@@ -1,0 +1,14 @@
+project = "@project@"
+namespace = "@project@-guard"
+# Replace these documentation addresses, the SSH alias and the TLS name.
+# Include management, monitoring and bastion networks here.
+protected = []  # e.g. ["192.0.2.10/32"]
+# containers = ["my-vpn"]  # optional Docker health checks
+
+[[nodes]]
+name = "edge1"
+alias = "edge1-admin"
+ip = "203.0.113.10"
+domain = "edge1.example.org"
+tcp = [443]
+udp = []

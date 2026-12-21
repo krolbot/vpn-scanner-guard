@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh VPN scanner lists for %i
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=@python@ -I -m vpn_guard --json -p %i refresh
+TimeoutStartSec=900
+TimeoutStopSec=900
+UMask=0077
+NoNewPrivileges=true

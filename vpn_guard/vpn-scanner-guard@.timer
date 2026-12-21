@@ -1,11 +1,11 @@
 [Unit]
-Description=Daily validated Strike VPN scanner-source refresh
+Description=Daily VPN scanner list refresh for %i
 
 [Timer]
 OnCalendar=*-*-* 03:17:00 UTC
 RandomizedDelaySec=4h
+AccuracySec=5m
 Persistent=true
-Unit=strike-vpn-rkn-refresh.service
 
 [Install]
 WantedBy=timers.target

@@ -2,21 +2,18 @@ import base64
 import hashlib
 import ipaddress
 import json
-import pathlib
 import re
 import socket
 import urllib.request
 
-from guard_common import MAX_DOWNLOAD, PATHS, REPOSITORY, digest, parse_list, validate
-
-ROOT = pathlib.Path(__file__).parent
+from .guard_common import MAX_DOWNLOAD, PATHS, REPOSITORY, digest, parse_list, validate
 
 
 def fetch(url, limit):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "strike-rkn-data/1",
+            "User-Agent": "vpn-scanner-guard/1",
             "Accept": "application/vnd.github+json",
         },
     )
@@ -70,10 +67,10 @@ def artifact(protected, previous=None):
     return value
 
 
-def rules(family, policy):
-    chain = "STRIKE-RKN"
+def rules(project, family, policy):
+    chain = project.namespace.upper()
     before = "ufw-before-input" if family == 4 else "ufw6-before-input"
-    name = "strike-rkn-v" + str(family)
+    name = f"{project.namespace}-v" + str(family)
     result = [
         f"-A {before} -j {chain}",
         f"-A {chain} -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
@@ -86,7 +83,7 @@ def rules(family, policy):
         result.extend(
             [
                 common
-                + f' -m limit --limit 10/minute --limit-burst 5 -j LOG --log-prefix "STRIKE-RKN{family} DROP " --log-level 6',
+                + f' -m limit --limit 10/minute --limit-burst 5 -j LOG --log-prefix "{chain}{family} DROP " --log-level 6',
                 common + " -j DROP",
             ]
         )
@@ -94,10 +91,10 @@ def rules(family, policy):
     return result
 
 
-def patch_ufw(text, family, policy):
+def patch_ufw(project, text, family, policy):
     for kind in ["DECLARATION", "RULES"]:
-        begin = f"# BEGIN STRIKE-RKN {kind}\n"
-        end = f"# END STRIKE-RKN {kind}\n"
+        begin = f"# BEGIN {project.namespace.upper()} {kind}\n"
+        end = f"# END {project.namespace.upper()} {kind}\n"
         if text.count(begin) != text.count(end) or text.count(begin) > 1:
             raise ValueError("partial_or_duplicate_marker")
         if begin in text:
@@ -106,15 +103,15 @@ def patch_ufw(text, family, policy):
             )
     if text.count("*filter\n") != 1:
         raise ValueError("filter_table")
-    decl = "# BEGIN STRIKE-RKN DECLARATION\n:STRIKE-RKN - [0:0]\n# END STRIKE-RKN DECLARATION\n"
+    decl = f"# BEGIN {project.namespace.upper()} DECLARATION\n:{project.namespace.upper()} - [0:0]\n# END {project.namespace.upper()} DECLARATION\n"
     text = text.replace("*filter\n", "*filter\n" + decl, 1)
     idx = re.search(r"^-A ", text, re.M)
     if idx is None:
         raise ValueError("ufw_rules_missing")
     block = (
-        "# BEGIN STRIKE-RKN RULES\n"
-        + "\n".join(rules(family, policy))
-        + "\n# END STRIKE-RKN RULES\n"
+        f"# BEGIN {project.namespace.upper()} RULES\n"
+        + "\n".join(rules(project, family, policy))
+        + f"\n# END {project.namespace.upper()} RULES\n"
     )
     return text[: idx.start()] + block + text[idx.start() :]
 
@@ -123,54 +120,62 @@ def pack(content, mode=0o600):
     return {"content": base64.b64encode(content.encode()).decode(), "mode": mode}
 
 
-def payload(pre, data, policy):
+def payload(project, pre, data, policy):
     rsyslog = pre["rsyslog_active"]["out"].strip() == "active"
     filetext = {
-        "/usr/local/lib/strike-rkn/guard_common.py": (
-            (ROOT / "guard_common.py").read_text(),
+        f"/usr/local/lib/{project.namespace}/guard_common.py": (
+            project.script("guard_common.py"),
             0o644,
         ),
-        "/usr/local/libexec/strike-rkn-apply": (
-            (ROOT / "node_apply.py").read_text(),
+        f"/usr/local/libexec/{project.namespace}-apply": (
+            project.script("node_apply.py"),
             0o700,
         ),
-        "/etc/strike-rkn/artifact.json": (json.dumps(data, indent=2) + "\n", 0o600),
-        "/etc/strike-rkn/policy.json": (json.dumps(policy, indent=2) + "\n", 0o600),
-        "/etc/systemd/system/strike-rkn-sets.service": (
-            "[Unit]\nDescription=Restore validated Strike scanner-source sets\nDefaultDependencies=no\nAfter=local-fs.target\nBefore=ufw.service\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/python3 /usr/local/libexec/strike-rkn-apply restore\nRemainAfterExit=yes\n\n[Install]\nWantedBy=multi-user.target\n",
+        f"/etc/{project.namespace}/artifact.json": (
+            json.dumps(data, indent=2) + "\n",
+            0o600,
+        ),
+        f"/etc/{project.namespace}/policy.json": (
+            json.dumps(policy, indent=2) + "\n",
+            0o600,
+        ),
+        f"/etc/systemd/system/{project.namespace}-sets.service": (
+            f"[Unit]\nDescription=Restore validated scanner-source sets\nDefaultDependencies=no\nAfter=local-fs.target\nBefore=ufw.service\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/python3 /usr/local/libexec/{project.namespace}-apply restore\nRemainAfterExit=yes\n\n[Install]\nWantedBy=multi-user.target\n",
             0o644,
         ),
-        "/etc/systemd/system/ufw.service.d/strike-rkn.conf": (
-            "[Unit]\nRequires=strike-rkn-sets.service\nAfter=strike-rkn-sets.service\n",
+        f"/etc/systemd/system/ufw.service.d/{project.namespace}.conf": (
+            f"[Unit]\nRequires={project.namespace}-sets.service\nAfter={project.namespace}-sets.service\n",
             0o644,
         ),
-        "/etc/systemd/journald.conf.d/90-strike-rkn-bounds.conf": (
+        f"/etc/systemd/journald.conf.d/90-{project.namespace}-bounds.conf": (
             "[Journal]\nSystemMaxUse=512M\nRuntimeMaxUse=128M\n",
             0o644,
         ),
     }
     if rsyslog:
-        filetext["/etc/rsyslog.d/10-strike-rkn-journal-only.conf"] = (
-            '# Kernel messages are retained by the bounded system journal; avoid duplicate syslog files.\nif ($msg contains "STRIKE-RKN4 DROP " or $msg contains "STRIKE-RKN6 DROP ") then stop\n',
+        filetext[f"/etc/rsyslog.d/10-{project.namespace}-journal-only.conf"] = (
+            f'# Kernel messages are retained by the bounded system journal; avoid duplicate syslog files.\nif ($msg contains "{project.namespace.upper()}4 DROP " or $msg contains "{project.namespace.upper()}6 DROP ") then stop\n',
             0o644,
         )
     for family, name in [(4, "before.rules"), (6, "before6.rules")]:
         path = "/etc/ufw/" + name
-        candidate = patch_ufw(pre["before_files"][path], family, policy)
-        assert patch_ufw(candidate, family, policy) == candidate
+        candidate = patch_ufw(project, pre["before_files"][path], family, policy)
+        if patch_ufw(project, candidate, family, policy) != candidate:
+            raise ValueError("unstable_patch")
         clean = candidate
         for kind in ["DECLARATION", "RULES"]:
             clean = re.sub(
-                r"# BEGIN STRIKE-RKN "
+                rf"# BEGIN {project.namespace.upper()} "
                 + kind
-                + r"\n.*?# END STRIKE-RKN "
+                + rf"\n.*?# END {project.namespace.upper()} "
                 + kind
                 + r"\n",
                 "",
                 clean,
                 flags=re.S,
             )
-        assert clean == pre["before_files"][path], "foreign_bytes_changed"
+        if clean != pre["before_files"][path]:
+            raise ValueError("foreign_bytes_changed")
         filetext[path] = (candidate, 0o640)
     return {
         "artifact_id": data["artifact_id"],
@@ -189,8 +194,10 @@ def payload(pre, data, policy):
     }
 
 
-def build_targets(rows, live, main):
-    protected = [str(ipaddress.ip_network(main))]
+def build_targets(project, rows, live, main):
+    protected = list(project.protected)
+    if main:
+        protected.append(str(ipaddress.ip_network(main)))
     targets = []
     for n in live:
         for a in socket.getaddrinfo(n["address"], None):
@@ -215,15 +222,19 @@ def build_targets(rows, live, main):
                     if net.is_global:
                         protected.append(str(net))
         n = next(n for n in live if n["name"] == r["node"])
-        public = [i["rawInbound"] for i in n["configProfile"]["activeInbounds"]]
-        udp = [i["port"] for i in public if i["protocol"] == "hysteria"]
-        tcp = [80, 443] + [
-            i["port"]
-            for i in public
-            if i.get("streamSettings", {}).get("security") == "reality"
-        ]
+        if project.nodes:
+            public = []
+            tcp, udp = n["tcp"], n["udp"]
+        else:
+            public = [i["rawInbound"] for i in n["configProfile"]["activeInbounds"]]
+            udp = [i["port"] for i in public if i["protocol"] == "hysteria"]
+            tcp = [80, 443] + [
+                i["port"]
+                for i in public
+                if i.get("streamSettings", {}).get("security") == "reality"
+            ]
         policy = {
-            "project": "strike-vpn",
+            "project": project.name,
             "node": n["name"],
             "tcp": sorted(set(tcp)),
             "udp": sorted(set(udp)),
@@ -243,7 +254,7 @@ def build_targets(rows, live, main):
             "max_entries": 65536,
             "max_download": MAX_DOWNLOAD,
         }
-        domains = []
+        domains = [n["domain"]] if project.nodes else []
         for i in public:
             s = i.get("streamSettings", {})
             domains += s.get("realitySettings", {}).get("serverNames", [])
@@ -274,8 +285,10 @@ def build_targets(rows, live, main):
         ):
             raise ValueError("unreviewed_public_listener")
         if (
-            not set(tcp) <= {80, 443, 8443}
-            or set(tcp) & {22, n["port"]}
+            any(type(port) is not int for port in tcp + udp)
+            or not set(tcp) <= {80, 443, 8443}
+            or set(tcp)
+            & {22, r["ssh_port"], int(n["port"]) if not project.nodes else None}
             or set(udp) - {443}
         ):
             raise ValueError("unsafe_selector")

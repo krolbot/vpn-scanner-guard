@@ -1,12 +1,12 @@
 #!/usr/bin/python3
-"""Apply one validated Strike data artifact without reloading the firewall."""
+"""Apply one validated @label@ data artifact without reloading the firewall."""
 import datetime,fcntl,hashlib,ipaddress,json,os,pathlib,subprocess,sys,tempfile
-sys.path.insert(0,'/usr/local/lib/strike-rkn')
+sys.path.insert(0,'/usr/local/lib/@namespace@')
 from guard_common import validate
 os.environ['PATH']='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
-ROOT=pathlib.Path('/etc/strike-rkn')
-SETS={4:'strike-rkn-v4',6:'strike-rkn-v6'}
-NEXT={4:'strike-rkn-v4-next',6:'strike-rkn-v6-next'}
+ROOT=pathlib.Path('/etc/@namespace@')
+SETS={4:'@namespace@-v4',6:'@namespace@-v6'}
+NEXT={4:'@namespace@-v4-next',6:'@namespace@-v6-next'}
 def run(args,text=None,check=True):
  p=subprocess.run(args,input=text,text=True,capture_output=True,timeout=45)
  if check and p.returncode:raise RuntimeError('command_'+args[0]+'_exit_'+str(p.returncode))
@@ -71,7 +71,7 @@ def verify(data=None):
 if __name__=='__main__':
  try:
   ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
-  with open('/run/lock/strike-rkn.lock','a')as lock:
+  with open('/run/lock/@namespace@.lock','a')as lock:
    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
    mode=sys.argv[1]
    if mode=='verify':result=verify()

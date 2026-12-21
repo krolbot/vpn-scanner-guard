@@ -1,0 +1,81 @@
+# VPN Scanner Guard
+
+Install and refresh IPv4 and IPv6 source filters on your own Linux VPN nodes from one SSH controller. The controller checks each node before moving to the next. The daily job updates lists only. It never enrolls a node or updates executables.
+
+## First project
+
+1. On a Linux controller with Python 3.11+, OpenSSH and [uv](https://docs.astral.sh/uv/), install from the repository root or use `uv tool install ./vpn_scanner_guard-1.0.0-py3-none-any.whl` with a supplied wheel. No Python runtime dependencies. Run as the SSH operator, not with `sudo`.
+
+   ```sh
+   uv tool install .
+   vpn-scanner-guard --version
+   vpn-scanner-guard -p demo init
+   ```
+
+2. Edit `~/.config/vpn-scanner-guard/demo/config.toml`. The [template](vpn_guard/example.toml) deliberately fails validation until you supply a real public IPv4 and protected networks. Use a project name of 2–14 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit. Keep the generated namespace stable. Use one controller and one project per node.
+
+   - Add every management, bastion and monitoring IP or network to `protected` (use `/32` and `/128` for individual addresses). An overlap rejects the entire list; this is not a firewall allow rule.
+   - Repeat `[[nodes]]` for each host. `alias` is an existing SSH alias with a pinned host key, `User root`, explicit `IdentityFile` and unattended access without an agent. Never put keys in TOML. `ip` must match the SSH host and a local interface. `domain` must give a valid certificate and HTTP 200 on `https://domain/` when addressed directly at that IP from the node.
+   - Declare only public services. TCP 443 is required, TCP 80/8443 and UDP 443 are optional. Never share protected ports with SSH, management or monitoring. Optional `containers` lists required running Docker containers. With no container names, standalone mode needs neither Docker, Remnawave nor Hermes.
+   - Use Debian/Ubuntu nodes with active, enabled dual-stack UFW, systemd, journald, Python 3, iproute2, iptables/ip6tables, nft, curl, ipset kernel support and permission to create a temporary network namespace. The filter covers new INPUT traffic on the selected ports, **not** Docker-published FORWARD paths. Static mode checks listeners and HTTPS, not VPN tunnel availability.
+
+3. Check locally, then inspect live nodes without installing anything:
+
+   ```sh
+   vpn-scanner-guard -p demo validate
+   vpn-scanner-guard -p demo plan
+   ```
+
+   Review the aliases, ports, new installs, backup locations, protected count and feed revision. Start with one node and keep a separate console open. First installation can install `ipset` and `libipset13` via apt, adds UFW before-rules and a boot restore service, reloads UFW and restarts journald and active rsyslog. **Journal limits apply host-wide** (512 MiB persistent, 128 MiB runtime). Each selector logs at most 10/minute with burst 5. Confirm that these settings fit the host before approving.
+
+4. Substitute the `approval` from the reviewed plan. `apply` repeats discovery and refuses a different digest. It verifies fresh SSH access, rules, sets, HTTPS, and a local TEST-NET packet drop on each new node. `verify` checks the current fleet without installing or downloading lists.
+
+   ```sh
+   vpn-scanner-guard -p demo apply --approve REVIEWED_SHA256
+   vpn-scanner-guard -p demo verify
+   vpn-scanner-guard -p demo status
+   ```
+
+   `status` reads saved state only. Use `verify` for live health. To add nodes, edit the config and repeat steps 3–4. A changed config or controller version requires review before the next refresh. Removing a node, changing an enrolled listener or replacing installed node code requires separate maintenance; this CLI will not silently overwrite it.
+
+## Daily service
+
+Install the user units once, then enable each **verified** project separately. `units` does not start anything or replace conflicting files. Keep the installed Python environment in place.
+
+```sh
+vpn-scanner-guard units
+systemctl --user daemon-reload
+systemctl --user enable --now vpn-scanner-guard@demo.timer
+systemctl --user list-timers vpn-scanner-guard@demo.timer
+journalctl --user -u vpn-scanner-guard@demo.service -n 30
+```
+
+The persistent timer runs from 03:17 UTC with up to four hours of jitter. Missed runs can start immediately. For unattended operation enable lingering for the controller user (`loginctl enable-linger "$USER"` with administrator approval). For a different schedule use `systemctl --user edit vpn-scanner-guard@demo.timer`, reset `OnCalendar=` before setting the new time in `[Timer]`, then restart that timer. For manual data updates use `vpn-scanner-guard -p demo refresh`. A nonblocking per-project lock prevents overlapping runs.
+
+Failures are visible in the journal. Optional Telegram alerts: if Hermes is already configured for the operator, install [this user unit](examples/vpn-scanner-guard-alert@.service) under `~/.config/systemd/user/`, then add `[Unit]` and `OnFailure=vpn-scanner-guard-alert@%i.service` on separate lines via `systemctl --user edit vpn-scanner-guard@demo.service`. Reload the user manager and test the alert separately with the recipient's permission.
+
+## Automation
+
+Put global flags before the command: `vpn-scanner-guard --json -p demo plan`. Operational commands emit one JSON object. Require exit 0 and `ok: true`. Exit 1 carries a `reason`; exit 2 means invalid arguments. `status.ok` only means the state was readable: check `enrolled`, `review_required`, `last_refresh` and `last_failure` timestamps. The last failure is retained after recovery.
+
+An agent can run `validate`, `status`, `plan` and `verify` within the authorized project. Show the plan's `targets`, `aliases`, `install`, `listeners`, `revision` and `approval` to the operator. **Do not pipe the digest straight to apply.** After explicit authorization, pass the exact approved digest to `apply --approve`, then run `verify` and compare `artifact_id` with the applied result. On `plan_changed`, get a new review. Never retry a failed write blindly. Keep project state, node names and logs private.
+
+## Remnawave instead of static nodes
+
+Replace the static config with the layout in [examples/strike-vpn.toml](examples/strike-vpn.toml), adapting the project, namespace, container names and SSH aliases. Do not mix `nodes` and `remnawave`. This integration requires `remna-api -p PROJECT get /api/nodes` returning `response` as a list, a main host running the configured checker container with `/app/xray_config.json`, `nsenter`, curl and working SOCKS routes to every node. It tests each route twice against `https://www.gstatic.com/generate_204`. The service looks for `remna-api` in `~/.local/bin` and the system PATH.
+
+Keep `inventory.json` beside `config.toml` (a symlink to the trusted project inventory also works). It must provide `project`, `main_server.{ip,ssh_alias}`, `ssh_aliases.panel`, `ssh_aliases.nodes` (alias list) and `nodes_meta[alias].{ip,remnawave:{node_uuid,node_name}}`. The IDs, addresses and names must agree with the live panel and SSH configuration.
+
+For an existing format-2 installation, stop the old timer, wait for the service to finish and back up the original state. Copy `manifest.json`, `artifact.json` and `CHECKSUMS` together into the new project directory. Keep the original project and namespace. Check `status` and `plan`; expect no new installs for an unchanged fleet. Review, apply and verify before enabling the new timer. Do not run two schedulers or resume an old controller with stale state.
+
+## Updates and recovery
+
+Lists come from [C24Be/AS_Network_List](https://github.com/C24Be/AS_Network_List), pinned to one commit per download. Only the two blacklist text files are parsed. The controller checks hashes, network families, public ranges, prefix sizes, counts and protected networks. Both lists are required. Changes outside 0.5–2× the previous counts are rejected. A listed network can include legitimate users: review source coverage before installation.
+
+- `topology_review_required`: inspect `status`. New panel nodes can remain pending while enrolled nodes received updated data. Review the new plan. `config_review_required` and `controller_code_drift` stop updates before distribution.
+- `incomplete_state`, `manifest_hash` or `fleet_artifact_drift`: stop the timer with `systemctl --user disable --now vpn-scanner-guard@demo.timer`, check the service has exited and compare controller and node state. Do not delete checksums to force enrollment.
+- On a failed install or refresh the controller attempts rollback in reverse order. New installs also arm an eight-minute node rollback timer until checks pass. Check `rollback-status.json`, `rollout-plan.json` and `evidence/` in the project directory. For `rollback_incomplete` use the independent console and inspect each failed node. The exact initial backup is `node_backups[NAME]` in the plan. Only after comparing current UFW files against the backup and ruling out intervening edits, run `python3 /exact/backup/path/rollback.py rollback` as root on that node. This restores pre-install files, not a previous list revision. It does not uninstall apt packages. Reconcile state before resuming the timer.
+
+## Development
+
+Run `python3 -m unittest discover -s tests -v` and `uv build --wheel`. The offline suite uses simulated remote I/O and checks approval, first deployment, rejection and rollback. It does not modify a firewall. Publishing source or installing a wheel does not deploy to nodes.

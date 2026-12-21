@@ -3,9 +3,10 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
-import controller as c
+from vpn_guard import controller as c
 
 
 class Fleet(unittest.TestCase):
@@ -29,16 +30,23 @@ class Fleet(unittest.TestCase):
                 c.enrolled([self.a], live)
 
     def test_ambiguous_binding_fails_before_ssh(self):
-        aliases = ["strike-vpn-node-a", "strike-vpn-node-b"]
+        aliases = ["lab-node-a", "lab-node-b"]
         inventory = {
-            "project": "strike-vpn",
-            "main_server": {"ssh_alias": c.MAIN},
-            "ssh_aliases": {"nodes": aliases, "panel": c.MAIN},
+            "project": "lab",
+            "main_server": {"ssh_alias": "lab-main"},
+            "ssh_aliases": {"nodes": aliases, "panel": "lab-main"},
             "nodes_meta": {a: {"remnawave": {"node_uuid": "one"}} for a in aliases},
         }
         for node in [self.a, self.b]:
             with self.assertRaisesRegex(ValueError, "unmapped_or_duplicate_uuid"):
-                c.bindings([node], inventory)
+                c.bindings(
+                    SimpleNamespace(
+                        name="lab",
+                        panel={"main_alias": "lab-main", "node_prefix": "lab-node-"},
+                    ),
+                    [node],
+                    inventory,
+                )
 
     def test_live_management_network_is_protected(self):
         with self.assertRaisesRegex(ValueError, "protected_overlap"):
@@ -49,7 +57,15 @@ class Fleet(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
         manifest = json.dumps(
-            {"targets": active, "protected_inventory_hash": "hash", "files": {}}
+            {
+                "format": 3,
+                "namespace": "lab-guard",
+                "config_hash": "test",
+                "project": "lab",
+                "targets": active,
+                "protected_inventory_hash": "hash",
+                "files": {},
+            }
         ).encode()
         (root / "manifest.json").write_bytes(manifest)
         (root / "CHECKSUMS").write_text(
@@ -65,7 +81,7 @@ class Fleet(unittest.TestCase):
         new = dict(previous, artifact_id="new", source={"revision": "updated"})
         calls = []
 
-        def send(t, data, before):
+        def send(project, t, data, before):
             calls.append((t["node"], data["artifact_id"]))
             if fail and calls[-1] == ("B", "new"):
                 raise RuntimeError("postcheck")
@@ -74,13 +90,12 @@ class Fleet(unittest.TestCase):
         with (
             patch.multiple(
                 c,
-                ROOT=root,
                 code_hashes=lambda: {},
                 validate=lambda v: v,
-                inspect_fleet=lambda: ([self.a, self.b], previous["protected"], {}),
+                inspect_fleet=lambda p: ([self.a, self.b], previous["protected"], {}),
                 artifact=lambda *args: new,
-                remote_verify=lambda t: previous,
-                probes=lambda ts: {"route_count": len(ts)},
+                remote_verify=lambda p, t: previous,
+                probes=lambda p, ts: {"route_count": len(ts)},
                 send_data=send,
             ),
             patch("builtins.print"),
@@ -88,7 +103,11 @@ class Fleet(unittest.TestCase):
             with self.assertRaisesRegex(
                 RuntimeError, "postcheck" if fail else "topology_review_required"
             ):
-                c.refresh()
+                c.refresh(
+                    SimpleNamespace(
+                        root=root, name="lab", namespace="lab-guard", fingerprint="test"
+                    )
+                )
         return root, calls
 
     def test_pending_node_does_not_block_or_receive_update(self):

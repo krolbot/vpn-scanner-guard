@@ -1,9 +1,0 @@
-[Unit]
-Description=Report Strike firewall refresh failures
-
-[Service]
-Type=oneshot
-ExecStart=%h/.local/bin/hermes send --quiet --to telegram "Strike: не прошла ежедневная проверка защиты нод. Проверь журнал strike-vpn-rkn-refresh.service и состав нод."
-TimeoutStartSec=60
-UMask=0077
-NoNewPrivileges=true

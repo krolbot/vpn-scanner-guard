@@ -7,7 +7,7 @@ import subprocess
 
 TARGETS = globals()["TARGETS"]  # Supplied on stdin by controller.probes.
 pid = json.loads(
-    subprocess.check_output(["docker", "inspect", "xray-checker"], text=True)
+    subprocess.check_output(["docker", "inspect", "@checker@"], text=True)
 )[0]["State"]["Pid"]
 cfg = json.loads(pathlib.Path(f"/proc/{pid}/root/app/xray_config.json").read_text())
 outs = {x["tag"]: x for x in cfg["outbounds"]}
@@ -83,7 +83,7 @@ expected = {t["node"] for t in TARGETS}
 ok = covered == expected and all(r["ok"] for r in results)
 if (
     json.loads(
-        subprocess.check_output(["docker", "inspect", "xray-checker"], text=True)
+        subprocess.check_output(["docker", "inspect", "@checker@"], text=True)
     )[0]["State"]["Pid"]
     != pid
     or json.loads(pathlib.Path(f"/proc/{pid}/root/app/xray_config.json").read_text())

@@ -19,10 +19,10 @@ def run(args, check=True):
     return p
 
 
-policy = json.loads(pathlib.Path("/etc/strike-rkn/policy.json").read_text())
-artifact = json.loads(pathlib.Path("/etc/strike-rkn/artifact.json").read_text())
+policy = json.loads(pathlib.Path("/etc/@namespace@/policy.json").read_text())
+artifact = json.loads(pathlib.Path("/etc/@namespace@/artifact.json").read_text())
 check = json.loads(
-    run(["python3", "/usr/local/libexec/strike-rkn-apply", "verify"]).stdout
+    run(["python3", "/usr/local/libexec/@namespace@-apply", "verify"]).stdout
 )
 chains = {}
 for family, tool, file, before in [
@@ -30,8 +30,8 @@ for family, tool, file, before in [
     (6, "ip6tables", "before6.rules", "ufw6-before-input"),
 ]:
     text = pathlib.Path("/etc/ufw/" + file).read_text()
-    block = text.split("# BEGIN STRIKE-RKN RULES\n")[1].split(
-        "# END STRIKE-RKN RULES\n"
+    block = text.split("# BEGIN @chain@ RULES\n")[1].split(
+        "# END @chain@ RULES\n"
     )[0]
     rules = block.splitlines()
     for line in rules:
@@ -40,21 +40,21 @@ for family, tool, file, before in [
         run([tool] + args)
     active = run([tool, "-S", before]).stdout.splitlines()
     assert (
-        next(l for l in active if l.startswith("-A ")) == f"-A {before} -j STRIKE-RKN"
+        next(l for l in active if l.startswith("-A ")) == f"-A {before} -j @chain@"
     )
-    own = run([tool, "-S", "STRIKE-RKN"]).stdout.splitlines()
+    own = run([tool, "-S", "@chain@"]).stdout.splitlines()
     assert len([x for x in own if x.startswith("-A ")]) == len(rules) - 1
     chains[str(family)] = {
         "rules": len(rules) - 1,
         "early_hook": True,
         "selectors": {"tcp": policy["tcp"], "udp": policy["udp"]},
-        "counters": run([tool, "-nvxL", "STRIKE-RKN"]).stdout,
+        "counters": run([tool, "-nvxL", "@chain@"]).stdout,
     }
 loader = run(
     [
         "systemctl",
         "show",
-        "strike-rkn-sets.service",
+        "@namespace@-sets.service",
         "-p",
         "ActiveState",
         "-p",
@@ -81,7 +81,7 @@ ufw = run(
         "After",
     ]
 ).stdout
-assert "ActiveState=active" in ufw and "strike-rkn-sets.service" in ufw
+assert "ActiveState=active" in ufw and "@namespace@-sets.service" in ufw
 assert "Status: active" in run(["ufw", "status"]).stdout
 assert "ENABLED=yes" in pathlib.Path("/etc/ufw/ufw.conf").read_text()
 j = run(["systemd-analyze", "cat-config", "systemd/journald.conf"]).stdout
@@ -90,7 +90,7 @@ for key, value in [("SystemMaxUse", "512M"), ("RuntimeMaxUse", "128M")]:
     assert values and values[-1].strip() == value
 assert run(["systemctl", "is-active", "systemd-journald"]).stdout.strip() == "active"
 containers = []
-for name in ["remnanode", "caddy", "caddy-selfsteal"]:
+for name in @containers@:
     p = run(["docker", "inspect", name], check=False)
     if p.returncode == 0:
         d = json.loads(p.stdout)[0]
@@ -120,8 +120,8 @@ result = {
     "script_hashes": {
         f: hashlib.sha256(pathlib.Path(f).read_bytes()).hexdigest()
         for f in [
-            "/usr/local/libexec/strike-rkn-apply",
-            "/usr/local/lib/strike-rkn/guard_common.py",
+            "/usr/local/libexec/@namespace@-apply",
+            "/usr/local/lib/@namespace@/guard_common.py",
         ]
     },
     "listeners": run(["ss", "-Hlntup"]).stdout,
@@ -132,8 +132,8 @@ result = {
     "rules": {
         str(f): pathlib.Path("/etc/ufw/" + name)
         .read_text()
-        .split("# BEGIN STRIKE-RKN RULES\n")[1]
-        .split("# END STRIKE-RKN RULES\n")[0]
+        .split("# BEGIN @chain@ RULES\n")[1]
+        .split("# END @chain@ RULES\n")[0]
         .splitlines()
         for f, name in [(4, "before.rules"), (6, "before6.rules")]
     },

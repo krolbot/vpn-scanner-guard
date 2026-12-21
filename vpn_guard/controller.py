@@ -1,29 +1,28 @@
-#!/usr/bin/python3
-"""One controller, one validated data artifact, the enrolled Strike fleet."""
+"""One controller, one validated data artifact, one enrolled fleet."""
 
 import datetime
 import fcntl
 import hashlib
 import json
 import os
-import pathlib
 import re
 import socket
 import subprocess
-import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-from build_artifact import artifact, build_targets, rules
-from guard_common import reject_overlap, validate
+from .build_artifact import artifact, build_targets, rules
+from .guard_common import reject_overlap, validate
+from .project import CODE
 
-CODE = pathlib.Path(__file__).resolve().parent
-ROOT = pathlib.Path.home() / "vpn-projects/strike-vpn/scanner-guard"
-MAIN = "strike-main-server"
 SSH = [
     "ssh",
     "-o",
     "BatchMode=yes",
+    "-o",
+    "ClearAllForwardings=yes",
+    "-o",
+    "ForwardAgent=no",
     "-o",
     "StrictHostKeyChecking=yes",
     "-o",
@@ -44,12 +43,18 @@ def invoke(args, text=None, timeout=120):
         args, input=text, text=True, capture_output=True, timeout=timeout
     )
     if p.returncode:
+        if args[0] == "ssh":
+            raise RuntimeError(
+                "ssh_connection_failed"
+                if p.returncode == 255
+                else "remote_check_failed"
+            )
         raise RuntimeError("step_failed_" + args[0])
     return p.stdout
 
 
-def save(name, value):
-    fd, tmp = tempfile.mkstemp(dir=ROOT, prefix="." + name)
+def save(project, name, value):
+    fd, tmp = tempfile.mkstemp(dir=project.root, prefix="." + name)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -57,14 +62,14 @@ def save(name, value):
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, ROOT / name)
+        os.replace(tmp, project.root / name)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
 
 
-def panel():
-    nodes = json.loads(invoke(["remna-api", "-p", "strike-vpn", "get", "/api/nodes"]))[
+def panel(project):
+    nodes = json.loads(invoke(["remna-api", "-p", project.name, "get", "/api/nodes"]))[
         "response"
     ]
     if not nodes or any(
@@ -79,11 +84,11 @@ def panel():
     return sorted(nodes, key=lambda n: n["uuid"])
 
 
-def bindings(nodes, inventory):
+def bindings(project, nodes, inventory):
     if (
-        inventory["project"] != "strike-vpn"
-        or inventory["main_server"]["ssh_alias"] != MAIN
-        or inventory["ssh_aliases"]["panel"] != MAIN
+        inventory["project"] != project.name
+        or inventory["main_server"]["ssh_alias"] != project.panel["main_alias"]
+        or inventory["ssh_aliases"]["panel"] != project.panel["main_alias"]
     ):
         raise ValueError("project_identity")
     result = {}
@@ -97,7 +102,7 @@ def bindings(nodes, inventory):
             == n["uuid"]
         ]
         if len(found) != 1 or not re.fullmatch(
-            "strike-vpn-node-[a-zA-Z0-9-]+", found[0]
+            re.escape(project.panel["node_prefix"]) + "[a-zA-Z0-9-]+", found[0]
         ):
             raise ValueError("unmapped_or_duplicate_uuid")
         a = found[0]
@@ -122,18 +127,25 @@ def endpoint(alias, expected):
         raise RuntimeError("ssh_endpoint")
 
 
-def inspect_fleet():
-    inventory = json.loads((ROOT.parent / "inventory.json").read_text())
-    nodes = panel()
-    aliases = bindings(nodes, inventory)
-    main = inventory["main_server"]["ip"]
-    endpoint(MAIN, main)
+def inspect_fleet(project):
+    if project.nodes:
+        nodes = [dict(n, uuid=n["alias"], address=n["ip"]) for n in project.nodes]
+        aliases = {n["uuid"]: n["alias"] for n in nodes}
+        main = None
+    else:
+        inventory = json.loads((project.root / "inventory.json").read_text())
+        nodes = panel(project)
+        aliases = bindings(project, nodes, inventory)
+        main = inventory["main_server"]["ip"]
+        endpoint(project.panel["main_alias"], main)
 
     def inspect(n):
         alias = aliases[n["uuid"]]
-        endpoint(alias, inventory["nodes_meta"][alias]["ip"])
+        endpoint(
+            alias, n["ip"] if project.nodes else inventory["nodes_meta"][alias]["ip"]
+        )
         row = json.loads(
-            invoke(SSH + [alias, "python3 -"], (CODE / "preflight.py").read_text())
+            invoke(SSH + [alias, "python3 -"], project.script("preflight.py"))
         )
         if (
             row["uid"]
@@ -150,7 +162,7 @@ def inspect_fleet():
             )
         ):
             raise RuntimeError("preflight_health")
-        if not {"remnanode", "caddy"} <= {
+        if not set(project.containers) <= {
             c["name"] for c in row["containers"] if c["running"]
         }:
             raise RuntimeError("container_health")
@@ -164,7 +176,7 @@ def inspect_fleet():
 
     with ThreadPoolExecutor(4) as pool:
         rows = list(pool.map(inspect, nodes))
-    targets, protected = build_targets(rows, nodes, main)
+    targets, protected = build_targets(project, rows, nodes, main)
     if len({t["ip"] for t in targets}) != len(nodes):
         raise RuntimeError("duplicate_endpoint")
     for t, row in zip(targets, rows):
@@ -208,59 +220,110 @@ def enrolled(accepted, live):
     return active, pending
 
 
-def probes(targets):
-    code = "TARGETS=" + repr(targets) + "\n" + (CODE / "probe_checker.py").read_text()
+def cover(t):
+    cover = []
+    for check in t["tls_checks"]:
+        domain, port, connect_ip = check["domain"], check["port"], check["ip"]
+        code = (
+            "import subprocess,json;p=subprocess.run("
+            + repr(
+                [
+                    "curl",
+                    "-q",
+                    "--noproxy",
+                    "*",
+                    "-fsS",
+                    "--connect-timeout",
+                    "5",
+                    "--max-time",
+                    "12",
+                    "--resolve",
+                    f"{domain}:{port}:" + connect_ip,
+                    f"https://{domain}:{port}/",
+                    "-o",
+                    "/dev/null",
+                    "-w",
+                    "%{http_code}",
+                ]
+            )
+            + ',capture_output=True,text=True);print(json.dumps({"rc":p.returncode,"http":p.stdout}))'
+        )
+        p = json.loads(invoke(SSH + [t["alias"], "python3 -"], code, timeout=25))
+        if p != {"rc": 0, "http": "200"}:
+            raise RuntimeError("tls_check")
+        cover.append(port)
+    if not cover:
+        raise RuntimeError("no_cover")
+    return cover
+
+
+def probes(project, targets):
+    if project.nodes:
+        for target in targets:
+            cover(target)
+        return {"route_count": 0}
+    code = "TARGETS=" + repr(targets) + "\n" + project.script("probe_checker.py")
     # JSON data is embedded as a Python literal, never in a shell command.
-    response = json.loads(invoke(SSH + [MAIN, "python3 -"], code, timeout=240))
+    response = json.loads(
+        invoke(SSH + [project.panel["main_alias"], "python3 -"], code, timeout=240)
+    )
     if not response["ok"] or response["nodes"] != len(targets):
         raise RuntimeError("probe_coverage")
     return response
 
 
-def remote_verify(t):
+def remote_verify(project, t):
     result = json.loads(
         invoke(
             SSH + [t["alias"], "python3 -"],
-            (CODE / "verify_node.py").read_text(),
+            project.script("verify_node.py"),
             timeout=90,
         )
     )
     if not result["ok"] or result["failed_units"].strip():
         raise RuntimeError("node_health")
+    if not set(project.containers) <= {
+        c["name"] for c in result["containers"] if c["running"]
+    }:
+        raise RuntimeError("container_health")
     if result["policy"] != t["policy"]:
         raise RuntimeError("node_policy_drift")
     expected = {
-        "/usr/local/libexec/strike-rkn-apply": "node_apply.py",
-        "/usr/local/lib/strike-rkn/guard_common.py": "guard_common.py",
+        f"/usr/local/libexec/{project.namespace}-apply": "node_apply.py",
+        f"/usr/local/lib/{project.namespace}/guard_common.py": "guard_common.py",
     }
     for remote, local in expected.items():
         if (
             result["script_hashes"][remote]
-            != hashlib.sha256((CODE / local).read_bytes()).hexdigest()
+            != hashlib.sha256(project.script(local).encode()).hexdigest()
         ):
             raise RuntimeError("node_code_drift")
     check_listeners(t, result)
     for f in (4, 6):
-        if result["rules"][str(f)] != rules(f, t["policy"]):
+        if result["rules"][str(f)] != rules(project, f, t["policy"]):
             raise RuntimeError("selector_mismatch")
     return result
 
 
 def code_hashes():
     return {
-        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in sorted(CODE.glob("*.py"))
+        str(p.relative_to(CODE)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted([*CODE.glob("*.py"), *(CODE / "remote").glob("*.py.in")])
     }
 
 
-def send_data(t, data, baseline):
+def send_data(project, t, data, baseline):
     result = json.loads(
         invoke(
-            SSH + [t["alias"], "python3 /usr/local/libexec/strike-rkn-apply refresh"],
+            SSH
+            + [
+                t["alias"],
+                f"python3 /usr/local/libexec/{project.namespace}-apply refresh",
+            ],
             json.dumps(data),
         )
     )
-    after = remote_verify(t)
+    after = remote_verify(project, t)
     if (
         not result["ok"]
         or after["artifact_id"] != data["artifact_id"]
@@ -270,34 +333,54 @@ def send_data(t, data, baseline):
     return after
 
 
-def refresh():
-    manifest_bytes = (ROOT / "manifest.json").read_bytes()
-    if (ROOT / "CHECKSUMS").read_text().splitlines()[0] != hashlib.sha256(
+STATE = ("manifest.json", "artifact.json", "CHECKSUMS")
+
+
+def accepted(project, *, review=False):
+    if not any((project.root / name).exists() for name in STATE):
+        if review:
+            return {}, None
+        raise RuntimeError("plan_and_apply_required")
+    if not all((project.root / name).is_file() for name in STATE):
+        raise RuntimeError("incomplete_state")
+    manifest_bytes = (project.root / "manifest.json").read_bytes()
+    if (project.root / "CHECKSUMS").read_text().partition("\n")[0] != hashlib.sha256(
         manifest_bytes
     ).hexdigest() + "  manifest.json":
         raise RuntimeError("manifest_hash")
     manifest = json.loads(manifest_bytes)
-    if manifest["files"] != code_hashes():
+    if manifest["project"] != project.name or manifest["format"] not in (2, 3):
+        raise RuntimeError("accepted_state_mismatch")
+    if manifest["format"] == 3 and manifest["namespace"] != project.namespace:
+        raise RuntimeError("namespace_change")
+    if not review and manifest.get("config_hash") != project.fingerprint:
+        raise RuntimeError("config_review_required")
+    if not review and manifest["files"] != code_hashes():
         raise RuntimeError("controller_code_drift")
-    previous = validate(json.loads((ROOT / "artifact.json").read_text()))
+    previous = validate(json.loads((project.root / "artifact.json").read_text()))
     if manifest["protected_inventory_hash"] != previous["protected_hash"]:
         raise RuntimeError("protected_inventory_drift")
-    live, protected, _ = inspect_fleet()
+    return manifest, previous
+
+
+def refresh(project):
+    manifest, previous = accepted(project)
+    live, protected, _ = inspect_fleet(project)
     targets, pending = enrolled(manifest["targets"], live)
     candidate = artifact(previous["protected"], previous)
     # Additional approved inventory addresses must be safe even before enrollment.
     reject_overlap(previous["lists"], protected)
     reject_overlap(candidate["lists"], protected)
-    before = {t["node"]: remote_verify(t) for t in targets}
+    before = {t["node"]: remote_verify(project, t) for t in targets}
     if any(v["artifact_id"] != previous["artifact_id"] for v in before.values()):
         raise RuntimeError("fleet_artifact_drift")
-    baseline = probes(targets)
+    baseline = probes(project, targets)
     done = []
     reports = []
     try:
         for t in targets:
             done.append(t)
-            after = send_data(t, candidate, before[t["node"]])
+            after = send_data(project, t, candidate, before[t["node"]])
             reports.append(
                 {
                     "node": t["node"],
@@ -305,23 +388,26 @@ def refresh():
                     "counts": after["counts"],
                 }
             )
-        if inspect_fleet()[:2] != (live, protected):
+        if inspect_fleet(project)[:2] != (live, protected):
             raise RuntimeError("topology_changed_during_run")
-        final = probes(targets)
+        final = probes(project, targets)
         if final["route_count"] != baseline["route_count"]:
             raise RuntimeError("route_count_changed")
-        save("artifact.json", candidate)
-    except Exception:
+        save(project, "artifact.json", candidate)
+    except BaseException:
         failed = []
         for t in reversed(done):
             try:
-                send_data(t, previous, before[t["node"]])
+                send_data(project, t, previous, before[t["node"]])
             except Exception:
                 failed.append(t["node"])
         save(
+            project,
             "rollback-status.json",
             {"failed_nodes": failed, "target_artifact_id": previous["artifact_id"]},
         )
+        if failed:
+            raise RuntimeError("rollback_incomplete")
         raise
     report = {
         "ok": not pending and protected == previous["protected"],
@@ -336,35 +422,17 @@ def refresh():
         "pending_enrollment": pending,
         "topology_review": protected != previous["protected"],
     }
-    save("refresh-status.json", report)
-    print(json.dumps(report))
+    save(project, "refresh-status.json", report)
     if pending or report["topology_review"]:
         raise RuntimeError("topology_review_required")
+    return report
 
 
-def lock_run():
-    lock = open(ROOT / "refresh.lock", "a")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    return lock
-
-
-if __name__ == "__main__":
+def lock_run(project):
+    lock = open(project.root / "refresh.lock", "a")
     try:
-        with lock_run():
-            refresh()
-    except Exception as e:
-        reason = (
-            str(e)
-            if isinstance(e, (RuntimeError, ValueError))
-            and re.fullmatch("[a-z0-9_-]{1,60}", str(e))
-            else "unexpected_failure"
-        )
-        result = {
-            "ok": False,
-            "failed_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "error_class": type(e).__name__,
-            "reason": reason,
-        }
-        save("refresh-failure.json", result)
-        print(json.dumps(result))
-        sys.exit(1)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        raise
+    return lock

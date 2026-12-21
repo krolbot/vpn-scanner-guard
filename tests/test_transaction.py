@@ -19,7 +19,7 @@ if __name__ == "__main__":
     module = types.ModuleType("node_apply")
     exec(NODE, module.__dict__)
     state = pathlib.Path(
-        tempfile.mkdtemp(prefix="strike-rkn-verify-", dir=os.environ["TMPDIR"])
+        tempfile.mkdtemp(prefix="vpn-guard-verify-", dir=os.environ["TMPDIR"])
     )
     module.ROOT = state
     try:
@@ -30,7 +30,7 @@ if __name__ == "__main__":
         failures = []
 
         def failed_v6(args, text=None, check=True):
-            if args[:3] == ["ipset", "swap", "strike-rkn-v6"]:
+            if args[:3] == ["ipset", "swap", module.SETS[6]]:
                 raise RuntimeError("injected_swap_v6_failure")
             return original(args, text, check)
 
@@ -65,7 +65,7 @@ if __name__ == "__main__":
         assert oldfiles == {p.name: p.read_bytes() for p in state.iterdir()}
 
         def failed_prepare(args, text=None, check=True):
-            if args == ["ipset", "restore"] and "strike-rkn-v6-next" in (text or ""):
+            if args == ["ipset", "restore"] and module.NEXT[6] in (text or ""):
                 raise RuntimeError("injected_prepare_failure")
             return original(args, text, check)
 
@@ -79,8 +79,8 @@ if __name__ == "__main__":
         module.run = original
         module.verify(DATA)
         assert sorted(original(["ipset", "list", "-name"]).stdout.splitlines()) == [
-            "strike-rkn-v4",
-            "strike-rkn-v6",
+            module.SETS[4],
+            module.SETS[6],
         ]
         assert oldfiles == {p.name: p.read_bytes() for p in state.iterdir()}
         print(

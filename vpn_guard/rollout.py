@@ -1,62 +1,29 @@
 """Review a fleet change with no writes, then apply its exact digest serially."""
 
-import argparse
 import base64
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import tempfile
+from pathlib import Path
 
-from build_artifact import payload
-from controller import (
-    CODE,
-    ROOT,
+from .build_artifact import artifact, payload
+from .controller import (
     SSH,
+    STATE,
+    accepted,
     code_hashes,
+    cover,
     inspect_fleet,
     invoke,
-    lock_run,
     probes,
     remote_verify,
     save,
 )
-from guard_common import digest, validate
-
-
-def cover(t):
-    cover = []
-    for check in t["tls_checks"]:
-        domain, port, connect_ip = check["domain"], check["port"], check["ip"]
-        code = (
-            "import subprocess,json;p=subprocess.run("
-            + repr(
-                [
-                    "curl",
-                    "-fsS",
-                    "--connect-timeout",
-                    "5",
-                    "--max-time",
-                    "12",
-                    "--resolve",
-                    f"{domain}:{port}:" + connect_ip,
-                    f"https://{domain}:{port}/",
-                    "-o",
-                    "/dev/null",
-                    "-w",
-                    "%{http_code}",
-                ]
-            )
-            + ',capture_output=True,text=True);print(json.dumps({"rc":p.returncode,"http":p.stdout}))'
-        )
-        p = json.loads(invoke(SSH + [t["alias"], "python3 -"], code, timeout=25))
-        if p != {"rc": 0, "http": "200"}:
-            raise RuntimeError("tls_check")
-        cover.append(port)
-    if not cover:
-        raise RuntimeError("no_cover")
-    return cover
+from .guard_common import digest, validate
 
 
 def topology(previous, protected):
@@ -66,11 +33,18 @@ def topology(previous, protected):
     return validate(candidate)
 
 
-def check_new(row):
+def check_new(project, row):
     if (
-        any("STRIKE-RKN" in row[k]["out"] for k in ("iptables", "ip6tables"))
+        any(
+            project.namespace.upper() in row[k]["out"]
+            for k in ("iptables", "ip6tables")
+        )
         or row["owned_path_conflicts"]
-        or any("STRIKE-RKN" in v for v in row["before_files"].values())
+        or any(
+            re.search(r"# BEGIN [A-Z0-9-]+ DECLARATION", v)
+            or project.namespace.upper() in v
+            for v in row["before_files"].values()
+        )
     ):
         raise ValueError("partial_install")
     if not row["tools"]["ipset"]:
@@ -87,16 +61,15 @@ def check_new(row):
             raise ValueError("unsafe_packages")
 
 
-def plan():
-    old = json.loads((ROOT / "manifest.json").read_text())
-    previous = validate(json.loads((ROOT / "artifact.json").read_text()))
-    if (
-        old["protected_inventory_hash"] != previous["protected_hash"]
-        or old["project"] != "strike-vpn"
-    ):
-        raise RuntimeError("accepted_state_mismatch")
-    targets, protected, rows = inspect_fleet()
-    candidate = topology(previous, protected)
+def plan(project):
+    old, previous = accepted(project, review=True)
+    targets, protected, rows = inspect_fleet(project)
+    known = {t["uuid"]: t for t in old.get("targets", [])}
+    if previous and (not known or len(known) != len(old["targets"])):
+        raise ValueError("invalid_enrollment")
+    if set(known) - {t["uuid"] for t in targets}:
+        raise RuntimeError("review_removed_target")
+    candidate = topology(previous, protected) if previous else artifact(protected)
     packages = {}
     backups = {}
     before = {}
@@ -106,20 +79,24 @@ def plan():
         row = rows[k]
         coverage[k] = cover(t)
         if row["installed"]:
-            v = remote_verify(t)
+            if not previous or known.get(t["uuid"]) != t:
+                raise RuntimeError("unrecognized_installation")
+            v = remote_verify(project, t)
             if v["artifact_id"] != previous["artifact_id"]:
                 raise RuntimeError("fleet_artifact_drift")
             if k in old.get("node_backups", {}):
                 backups[k] = old["node_backups"][k]
         else:
-            check_new(row)
-            p = payload(row, candidate, t["policy"])
+            if t["uuid"] in known:
+                raise RuntimeError("missing_installation")
+            check_new(project, row)
+            p = payload(project, row, candidate, t["policy"])
             p["hashes"] = {
                 path: hashlib.sha256(base64.b64decode(info["content"])).hexdigest()
                 for path, info in p["files"].items()
             }
             folder = (
-                "strike-rkn-"
+                f"{project.namespace}-"
                 + candidate["artifact_id"][:16]
                 + "-"
                 + str(len(row["backup_names"]))
@@ -130,10 +107,29 @@ def plan():
             packages[k] = p
             backups[k] = p["backup"]
         before[k] = row["containers"]
-    probe = probes(targets)
-    manifest = {k: old[k] for k in ("project", "refresh", "acceptance")}
-    manifest.update(
-        format=2,
+    routes = probes(project, targets)["route_count"] if project.panel else 0
+    manifest = dict(
+        format=3,
+        project=project.name,
+        namespace=project.namespace,
+        config_hash=project.fingerprint,
+        refresh={
+            "owner": "vpn-scanner-guard@" + project.name,
+            "schedule": "03:17 UTC + 0-4h",
+            "lock": "refresh.lock",
+            "timeout_sec": 900,
+            "request_timeout_sec": 30,
+            "data_only": True,
+            "executable_self_update": False,
+        },
+        acceptance=[
+            "fresh SSH",
+            "sets and UFW rules",
+            "journal",
+            "controlled drop on install",
+            "HTTPS",
+        ]
+        + (["checker routes"] if project.panel else []),
         targets=targets,
         files=code_hashes(),
         node_backups=backups,
@@ -142,18 +138,18 @@ def plan():
         protected_overlap=False,
         source=candidate["source"],
         artifact_id=candidate["artifact_id"],
-        previous_id=previous["artifact_id"],
+        previous_id=previous["artifact_id"] if previous else None,
         install_payloads={k: digest(p) for k, p in packages.items()},
         inverse_rollback="python3 <node_backup>/rollback.py rollback",
         baseline=before,
         cover_ports=coverage,
-        checker_routes=probe["route_count"],
+        checker_routes=routes,
     )
     return manifest, packages, previous, candidate, rows
 
 
-def rebind(t, previous, candidate):
-    code = (CODE / "rebind.py").read_text()
+def rebind(project, t, previous, candidate):
+    code = project.script("rebind.py")
     request = {"from": previous["artifact_id"], "candidate": candidate}
     v = json.loads(
         invoke(
@@ -164,9 +160,9 @@ def rebind(t, previous, candidate):
         raise RuntimeError("rebind_failed")
 
 
-def install(t, p):
-    stage = "/root/vpn-ops-stage/strike-rkn-" + digest(p)[:16] + ".py"
-    code = (CODE / "install_node.py").read_text()
+def install(project, t, p):
+    stage = f"/root/vpn-ops-stage/{project.namespace}-" + digest(p)[:16] + ".py"
+    code = project.script("install_node.py")
     write = (
         "import pathlib,sys,hashlib;p=pathlib.Path("
         + repr(stage)
@@ -189,28 +185,31 @@ def install(t, p):
         invoke(SSH + [t["alias"], "rm -f -- " + stage])
 
 
-def undo_install(t, p):
+def undo_install(project, t, p):
     backup = p["backup"]
     path = backup + "/rollback.py"
     invoke(
         SSH
         + [
             t["alias"],
-            f'if test -f {path} && ! test -f {backup}/rolled-back;then systemctl stop strike-rkn-install-rollback.timer || true; python3 {path} rollback || exit 1;fi; test ! -f /etc/strike-rkn/artifact.json && ufw status | grep -q "Status: active" && ! iptables -S | grep -q STRIKE-RKN && ! ip6tables -S | grep -q STRIKE-RKN',
+            f'if test -f {path} && ! test -f {backup}/rolled-back;then systemctl stop {project.namespace}-install-rollback.timer || true; python3 {path} rollback || exit 1;fi; test ! -f /etc/{project.namespace}/artifact.json && ufw status | grep -q "Status: active" && ! iptables -S | grep -q {project.namespace.upper()} && ! ip6tables -S | grep -q {project.namespace.upper()}',
         ]
     )
 
 
-def apply(manifest, packages, previous, candidate, rows):
+def apply(project, manifest, packages, previous, candidate, rows):
     targets = manifest["targets"]
     changed = []
     reports = []
-    backup = ROOT / "evidence" / ("before-" + digest(manifest))
-    backup.mkdir(mode=0o700, parents=True, exist_ok=False)
-    files = ["manifest.json", "artifact.json", "CHECKSUMS"]
-    for name in files:
-        shutil.copy2(ROOT / name, backup / name)
-    save("rollout-plan.json", manifest)
+    evidence = project.root / "evidence"
+    evidence.mkdir(mode=0o700, exist_ok=True)
+    backup = Path(
+        tempfile.mkdtemp(dir=evidence, prefix="before-" + digest(manifest) + "-")
+    )
+    if previous:
+        for name in STATE:
+            shutil.copy2(project.root / name, backup / name)
+    save(project, "rollout-plan.json", manifest)
     try:
         for t in sorted(targets, key=lambda t: t["node"] not in packages):
             k = t["node"]
@@ -218,13 +217,13 @@ def apply(manifest, packages, previous, candidate, rows):
             if k in packages:
                 invoke(SSH + [t["alias"], "test ! -e " + packages[k]["backup"]])
                 changed.append(t)
-                install(t, packages[k])
+                install(project, t, packages[k])
             elif previous != candidate:
                 changed.append(t)
-                rebind(t, previous, candidate)
+                rebind(project, t, previous, candidate)
             if invoke(SSH + [t["alias"], "id -u"]).strip() != "0":
                 raise RuntimeError("fresh_ssh")
-            after = remote_verify(t)
+            after = remote_verify(project, t)
             if (
                 after["artifact_id"] != candidate["artifact_id"]
                 or after["containers"] != rows[k]["containers"]
@@ -239,98 +238,75 @@ def apply(manifest, packages, previous, candidate, rows):
                 proof = json.loads(
                     invoke(
                         SSH + [t["alias"], "python3 -"],
-                        (CODE / "proof_node.py").read_text(),
+                        project.script("proof_node.py"),
                         timeout=100,
                     )
                 )
                 if (
                     not proof["ok"]
                     or not proof["test_state_removed"]
-                    or remote_verify(t)["artifact_id"] != candidate["artifact_id"]
+                    or remote_verify(project, t)["artifact_id"]
+                    != candidate["artifact_id"]
                 ):
                     raise RuntimeError("controlled_drop")
             ports = cover(t)
-            check = probes([t])
+            routes = probes(project, [t])["route_count"] if project.panel else 0
             if k in packages:
                 invoke(
                     SSH
                     + [
                         t["alias"],
-                        "systemctl stop strike-rkn-install-rollback.timer && ! systemctl is-active --quiet strike-rkn-install-rollback.timer",
+                        f"systemctl stop {project.namespace}-install-rollback.timer && ! systemctl is-active --quiet {project.namespace}-install-rollback.timer",
                     ]
                 )
             report = dict(
                 node=k,
                 ports=ports,
                 proof=proof,
-                routes=check["route_count"],
+                routes=routes,
                 artifact_id=after["artifact_id"],
             )
             reports.append(report)
-            print(json.dumps(report), flush=True)
         if (
-            inspect_fleet()[:2] != (targets, candidate["protected"])
-            or probes(targets)["route_count"] != manifest["checker_routes"]
+            inspect_fleet(project)[:2] != (targets, candidate["protected"])
+            or probes(project, targets)["route_count"] != manifest["checker_routes"]
         ):
             raise RuntimeError("fleet_postcheck")
-        save("rollout-verified.json", reports)
-        save("artifact.json", candidate)
-        save("manifest.json", manifest)
-        with tempfile.NamedTemporaryFile(mode="w", dir=ROOT, delete=False) as f:
-            for name in ("manifest.json", *manifest["files"]):
-                f.write(
-                    hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
-                    + "  "
-                    + name
-                    + "\n"
-                )
+        save(project, "rollout-verified.json", reports)
+        save(project, "artifact.json", candidate)
+        save(project, "manifest.json", manifest)
+        with tempfile.NamedTemporaryFile(mode="w", dir=project.root, delete=False) as f:
+            f.write(
+                hashlib.sha256(
+                    (project.root / "manifest.json").read_bytes()
+                ).hexdigest()
+                + "  manifest.json\n"
+            )
             f.flush()
             os.fsync(f.fileno())
-        os.replace(f.name, ROOT / "CHECKSUMS")
+        os.replace(f.name, project.root / "CHECKSUMS")
+        return reports
     except BaseException:
         failed = []
         for t in reversed(changed):
             k = t["node"]
             try:
                 if k in packages:
-                    undo_install(t, packages[k])
+                    undo_install(project, t, packages[k])
                 else:
-                    rebind(t, candidate, previous)
+                    rebind(project, t, candidate, previous)
             except Exception:
                 failed.append(k)
-        for name in files:
-            shutil.copy2(backup / name, ROOT / name)
+        for name in STATE:
+            if previous:
+                shutil.copy2(backup / name, project.root / name)
+            else:
+                (project.root / name).unlink(missing_ok=True)
         save(
+            project,
             "rollback-status.json",
-            {"failed_nodes": failed, "target_artifact_id": previous["artifact_id"]},
+            {"failed_nodes": failed, "target_artifact_id": manifest["previous_id"]},
         )
-        print("rollback failures", failed, flush=True)
+        if failed:
+            raise RuntimeError("rollback_incomplete")
         raise
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--apply", metavar="REVIEWED_SHA256")
-    args = parser.parse_args()
-    with lock_run():
-        data = plan()
-        m, packages, previous, candidate, rows = data
-        print(
-            json.dumps(
-                {
-                    "approval": digest(m),
-                    "targets": [t["node"] for t in m["targets"]],
-                    "install": list(packages),
-                    "protected": len(candidate["protected"]),
-                    "routes": m["checker_routes"],
-                    "covers": m["cover_ports"],
-                    "files_checked": len(m["files"]),
-                    "artifact_id": m["artifact_id"],
-                }
-            ),
-            flush=True,
-        )
-        if args.apply:
-            if args.apply != digest(m):
-                raise RuntimeError("plan_changed")
-            apply(*data)

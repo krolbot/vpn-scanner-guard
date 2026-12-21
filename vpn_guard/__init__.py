@@ -1,0 +1,1 @@
+"""VPN Scanner Guard controller."""

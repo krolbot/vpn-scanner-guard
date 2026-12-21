@@ -5,9 +5,9 @@ import json
 import runpy
 import sys
 
-node = runpy.run_path("/usr/local/libexec/strike-rkn-apply")
+node = runpy.run_path("/usr/local/libexec/@namespace@-apply")
 root = node["ROOT"]
-with open("/run/lock/strike-rkn.lock", "a") as lock:
+with open("/run/lock/@namespace@.lock", "a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     request = json.load(sys.stdin)
     current = json.loads((root / "artifact.json").read_text())

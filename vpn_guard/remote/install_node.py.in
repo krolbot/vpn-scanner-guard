@@ -50,7 +50,7 @@ def rollback():
     run(["systemctl", "daemon-reload"])
     reload = run(["ufw", "reload"], check=False)
     if reload.returncode or any(
-        "STRIKE-RKN" in run([tool, "-S"]).stdout for tool in ("iptables", "ip6tables")
+        "@chain@" in run([tool, "-S"]).stdout for tool in ("iptables", "ip6tables")
     ):
         # A failing UFW reload must not prevent removal of our exact owned hooks.
         for tool, before in [
@@ -58,18 +58,18 @@ def rollback():
             ("ip6tables", "ufw6-before-input"),
         ]:
             if (
-                run([tool, "-C", before, "-j", "STRIKE-RKN"], check=False).returncode
+                run([tool, "-C", before, "-j", "@chain@"], check=False).returncode
                 == 0
             ):
-                run([tool, "-D", before, "-j", "STRIKE-RKN"])
-            run([tool, "-F", "STRIKE-RKN"], check=False)
-            run([tool, "-X", "STRIKE-RKN"], check=False)
-    run(["systemctl", "disable", "--now", "strike-rkn-sets.service"], check=False)
+                run([tool, "-D", before, "-j", "@chain@"])
+            run([tool, "-F", "@chain@"], check=False)
+            run([tool, "-X", "@chain@"], check=False)
+    run(["systemctl", "disable", "--now", "@namespace@-sets.service"], check=False)
     for name in [
-        "strike-rkn-v4-next",
-        "strike-rkn-v6-next",
-        "strike-rkn-v4",
-        "strike-rkn-v6",
+        "@namespace@-v4-next",
+        "@namespace@-v6-next",
+        "@namespace@-v4",
+        "@namespace@-v6",
     ]:
         run(["ipset", "destroy", name], check=False)
     run(["systemctl", "restart", "systemd-journald"])
@@ -86,7 +86,7 @@ def install(p):
     global BASE
     BASE = pathlib.Path(p["backup"])
     if BASE.parent != pathlib.Path("/root/vpn-ops-backups") or not BASE.name.startswith(
-        "strike-rkn-"
+        "@namespace@-"
     ):
         raise ValueError("backup_path")
     if BASE.exists():
@@ -123,7 +123,7 @@ def install(p):
         if q.returncode:
             raise RuntimeError("package_install_failed")
     if any(
-        x.startswith("strike-rkn-")
+        x.startswith("@namespace@-")
         for x in run(["ipset", "list", "-name"]).stdout.splitlines()
     ):
         raise RuntimeError("existing_sets")
@@ -135,7 +135,7 @@ def install(p):
     files = {
         name: pathlib.Path(name).exists()
         for name in list(p["files"])
-        + ["/etc/strike-rkn/ipset.conf", "/etc/strike-rkn/status.json"]
+        + ["/etc/@namespace@/ipset.conf", "/etc/@namespace@/status.json"]
     }
     for name, exists in files.items():
         if exists:
@@ -150,7 +150,7 @@ def install(p):
     run(
         [
             "systemd-run",
-            "--unit=strike-rkn-install-rollback",
+            "--unit=@namespace@-install-rollback",
             "--on-active=8m",
             "/usr/bin/python3",
             str(BASE / "rollback.py"),
@@ -170,21 +170,21 @@ def install(p):
             path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
             path.write_bytes(base64.b64decode(info["content"]))
             path.chmod(info["mode"])
-        pathlib.Path("/etc/strike-rkn").chmod(0o700)
+        pathlib.Path("/etc/@namespace@").chmod(0o700)
         # Restore sets before the non-mutating firewall syntax check.
-        run(["python3", "/usr/local/libexec/strike-rkn-apply", "restore"])
+        run(["python3", "/usr/local/libexec/@namespace@-apply", "restore"])
         for tool, file in [
             ("iptables-restore", "/etc/ufw/before.rules"),
             ("ip6tables-restore", "/etc/ufw/before6.rules"),
         ]:
             run([tool, "--test", "--noflush"], pathlib.Path(file).read_text())
         run(
-            ["systemd-analyze", "verify", "/etc/systemd/system/strike-rkn-sets.service"]
+            ["systemd-analyze", "verify", "/etc/systemd/system/@namespace@-sets.service"]
         )
         if p["rsyslog"]:
             run(["rsyslogd", "-N1"])
         run(["systemctl", "daemon-reload"])
-        run(["systemctl", "enable", "--now", "strike-rkn-sets.service"])
+        run(["systemctl", "enable", "--now", "@namespace@-sets.service"])
         run(["systemctl", "restart", "systemd-journald"])
         if p["rsyslog"]:
             run(["systemctl", "restart", "rsyslog"])
@@ -192,19 +192,19 @@ def install(p):
         if reload.returncode:
             # Preserve unrelated UFW state; a broken global logger is not repaired by flushing tables.
             raise RuntimeError("ufw_reload_failed")
-        run(["python3", "/usr/local/libexec/strike-rkn-apply", "verify"])
+        run(["python3", "/usr/local/libexec/@namespace@-apply", "verify"])
         print(
             json.dumps(
                 {
                     "installed": True,
                     "backup": str(BASE),
-                    "rollback_timer": "strike-rkn-install-rollback.timer",
+                    "rollback_timer": "@namespace@-install-rollback.timer",
                     "artifact_id": p["artifact_id"],
                 }
             )
         )
     except Exception:
-        run(["systemctl", "stop", "strike-rkn-install-rollback.timer"], check=False)
+        run(["systemctl", "stop", "@namespace@-install-rollback.timer"], check=False)
         rollback()
         raise
 

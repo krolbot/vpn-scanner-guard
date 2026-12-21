@@ -16,6 +16,7 @@ def cmd(args):
 r = {
     "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "hostname": cmd(["hostname"])["out"].strip(),
+    "ssh_port": int(os.environ["SSH_CONNECTION"].split()[3]),
     "ssh_source": os.environ.get("SSH_CONNECTION", "").split()[0],
     "addresses": json.loads(cmd(["ip", "-j", "addr"])["out"]),
     "ufw_status": cmd(["ufw", "status", "verbose"]),
@@ -66,7 +67,7 @@ r["iptables"] = cmd(["iptables-save", "-c"])
 r["ip6tables"] = cmd(["ip6tables-save", "-c"])
 r["nft"] = cmd(["nft", "-j", "list", "ruleset"])
 r["containers"] = []
-for name in ["remnanode", "caddy", "caddy-selfsteal"]:
+for name in @containers@:
     p = cmd(["docker", "inspect", name])
     if p["rc"] == 0:
         d = json.loads(p["out"])[0]
@@ -87,17 +88,21 @@ if not r["tools"]["ipset"]:
 r["owned_path_conflicts"] = [
     str(p)
     for d in [
-        "/etc/strike-rkn",
+        "/etc/systemd/system/ufw.service.d",
+        "/etc/systemd/journald.conf.d",
         "/usr/local/libexec",
         "/etc/systemd/system",
         "/etc/rsyslog.d",
         "/etc/logrotate.d",
     ]
-    for p in pathlib.Path(d).glob("*strike*rkn*")
+    for p in pathlib.Path(d).glob("*@namespace@*")
 ]
+for directory in ("/etc/@namespace@", "/usr/local/lib/@namespace@"):
+    if pathlib.Path(directory).exists() and any(p.name != "__pycache__" for p in pathlib.Path(directory).iterdir()):
+        r["owned_path_conflicts"].append(directory)
 r["backup_names"] = sorted(
-    p.name for p in pathlib.Path("/root/vpn-ops-backups").glob("strike-rkn-*")
+    p.name for p in pathlib.Path("/root/vpn-ops-backups").glob("@namespace@-*")
 )
 r["uid"] = os.getuid()
-r["installed"] = pathlib.Path("/etc/strike-rkn/artifact.json").exists()
+r["installed"] = pathlib.Path("/etc/@namespace@/artifact.json").exists()
 print(json.dumps(r))
