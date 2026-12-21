@@ -1,0 +1,9 @@
+**
+!pyproject.toml
+!vpn_guard/
+!vpn_guard/*.py
+!vpn_guard/remote/
+!vpn_guard/remote/*.py.in
+!vpn_guard/example.toml
+!vpn_guard/vpn-scanner-guard@.service
+!vpn_guard/vpn-scanner-guard@.timer

@@ -5,6 +5,10 @@
 !/vpn_guard/
 !/tests/
 !/examples/
+!/.github/
+!/.dockerignore
+!/Dockerfile
+!/compose.yaml
 __pycache__/
 *.pyc
 *.json

@@ -133,7 +133,9 @@ def inspect_fleet(project):
         aliases = {n["uuid"]: n["alias"] for n in nodes}
         main = None
     else:
-        inventory = json.loads((project.root / "inventory.json").read_text())
+        inventory = json.loads(
+            project.config_path.with_name("inventory.json").read_text()
+        )
         nodes = panel(project)
         aliases = bindings(project, nodes, inventory)
         main = inventory["main_server"]["ip"]
@@ -375,6 +377,12 @@ def refresh(project):
     if any(v["artifact_id"] != previous["artifact_id"] for v in before.values()):
         raise RuntimeError("fleet_artifact_drift")
     baseline = probes(project, targets)
+    if (
+        not project.config_path.is_file()
+        or hashlib.sha256(project.config_path.read_bytes()).hexdigest()
+        != project.fingerprint
+    ):
+        raise RuntimeError("config_review_required")
     done = []
     reports = []
     try:

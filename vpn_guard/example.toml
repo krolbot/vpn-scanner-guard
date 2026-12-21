@@ -1,5 +1,3 @@
-project = "@project@"
-namespace = "@project@-guard"
 # Replace these documentation addresses, the SSH alias and the TLS name.
 # Include management, monitoring and bastion networks here.
 protected = []  # e.g. ["192.0.2.10/32"]
