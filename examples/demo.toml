@@ -1,0 +1,9 @@
+project = "demo"
+namespace = "vpn-guard"
+containers = ["remnanode", "caddy"]
+optional_containers = ["caddy-selfsteal"]
+
+[remnawave]
+main_alias = "demo-main-server"
+node_prefix = "demo-node-"
+checker = "xray-checker"

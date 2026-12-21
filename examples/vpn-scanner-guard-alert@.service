@@ -1,0 +1,9 @@
+[Unit]
+Description=Send VPN Scanner Guard failure for %i
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/hermes send --quiet --to telegram "VPN Scanner Guard: refresh failed for %i. Check journalctl --user -u vpn-scanner-guard@%i.service"
+TimeoutStartSec=60
+UMask=0077
+NoNewPrivileges=true

@@ -1,6 +1,12 @@
-*
+/*
 !/.gitignore
-!/*.py
-!/*.service
-!/*.timer
 !/README.md
+!/pyproject.toml
+!/vpn_guard/
+!/tests/
+!/examples/
+__pycache__/
+*.pyc
+*.json
+*.env
+config.toml
