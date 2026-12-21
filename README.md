@@ -4,16 +4,42 @@ Install and refresh IPv4 and IPv6 source filters on your own Linux VPN nodes fro
 
 ## Docker Compose
 
-Use [compose.yaml](compose.yaml) with Docker Compose v2 on Linux. Only the controller runs in Docker. It connects over SSH, without a Docker socket, host networking, privileged mode or local firewall capabilities. The image runs as UID 1000. Prepare a dedicated SSH directory with `config`, pinned `known_hosts` and only the required keys. Use container paths such as `IdentityFile ~/.ssh/edge1` and `User root` in the alias. Keep both mounted trees readable by UID 1000, project directories at 0700, configs and keys at 0600.
+Use [compose.yaml](compose.yaml) with Docker Compose v2 on Linux. Only the controller runs in Docker. It connects over SSH, without a Docker socket, host networking, privileged mode or local firewall capabilities. The image runs as UID 1000. Prepare a dedicated SSH directory with `config`, pinned `known_hosts` and only the required keys. Use container paths such as `IdentityFile ~/.ssh/edge1` and `User root` in the alias. Keep both mounted trees readable by UID 1000, `config/` and `ssh/` at 0700, config and keys at 0600, all owned by UID 1000.
 
 ```sh
 umask 077
-mkdir -p config/demo ssh
+mkdir -p config ssh
 docker compose pull
-docker compose run --rm -T guard template > config/demo/config.toml
+(set -C; docker compose run --rm -T guard template > config/config.toml)
 ```
 
-Edit `config/demo/config.toml` and the SSH files before continuing. Replace the documentation addresses and TLS name; check the **node requirements and host-wide changes** below before applying. For a different project, create `config/NAME/config.toml`. The directory name supplies `project` and defaults `namespace` to `NAME-guard`. `init` is not required. If specified, `project` must match the directory name.
+Edit **`config/config.toml`** (mounted as `/config/config.toml`) and the SSH files before continuing. Replace the documentation addresses and TLS name; check the **node requirements and host-wide changes** below before applying. Keep the directory mount so atomic file replacements are visible to the container.
+
+One file holds all projects. The table name identifies the project and defaults its namespace to `NAME-guard`. Add a new section to the same file, not a new directory. Print a section with `docker compose run --rm -T guard -p second template`. For example:
+
+```toml
+[projects.demo]
+protected = ["192.0.2.10/32"]
+[[projects.demo.nodes]]
+name = "edge1"
+alias = "edge1-admin"
+ip = "203.0.113.10"
+domain = "edge1.example.org"
+tcp = [443]
+udp = []
+
+[projects.second]
+protected = ["192.0.2.20/32"]
+[[projects.second.nodes]]
+name = "edge2"
+alias = "edge2-admin"
+ip = "203.0.113.20"
+domain = "edge2.example.org"
+tcp = [443]
+udp = []
+```
+
+Start with a single configured project:
 
 ```sh
 docker compose up -d
@@ -26,15 +52,19 @@ docker compose exec guard vpn-scanner-guard verify
 docker compose logs guard
 ```
 
-With one project, omit `-p`. With several, select one explicitly, e.g. `docker compose exec -T guard vpn-scanner-guard --json -p demo status`. Each command reloads the config. The default `serve` process scans `/config/*/config.toml` at startup and 30 seconds after each pass. It reports additions, edits, errors and removals as JSON. New projects wait for approval. Removing a config stops scheduling after the current run; it does not uninstall rules or erase state. An invalid project does not prevent other projects from running.
+With one project, omit `-p`. With several, select one explicitly, e.g. `docker compose exec -T guard vpn-scanner-guard --json -p demo status`. Each command reloads the config. The default `serve` process reads `/config/config.toml` at startup and 30 seconds after each pass. It reports additions, edits, errors and removals as JSON. New projects wait for approval. Removing a section stops scheduling after the current run; it does not uninstall rules or erase state. Only the changed section needs new approval. Invalid settings in one project do not block valid projects. A syntax error or duplicate table makes the entire TOML unreadable: the scheduler pauses until the file is corrected. Use `[projects]` alone to configure no projects.
 
 Daily refresh runs serially between 03:17 and 07:17 UTC with a stable per-config offset, catching up once after downtime. Failures are recorded and not retried until the next daily slot. Review changes to configuration or controller code via `plan` and `apply`. Do not enable a second systemd scheduler. Back up the `state` volume (`/data/NAME`); **do not run `docker compose down -v`** on an enrolled installation. `/config` and the SSH mount are read-only. For native installations the corresponding settings are `VPN_GUARD_CONFIG_DIR` and `VPN_GUARD_STATE_DIR`, both defaulting to `~/.config/vpn-scanner-guard` unless the config directory alone is overridden, in which case state follows the config.
 
 GitHub Actions tests every push to `main` and publishes the tested Linux amd64 image to `ghcr.io/krolbot/vpn-scanner-guard:sha-<full-commit>` and `:latest`. Pin a digest in Compose for controlled upgrades.
 
+## Upgrade from 1.x
+
+Stop the old scheduler and back up configuration and state before upgrading. In the shared `config.toml`, put each project’s settings under `[projects.NAME]`, remove the old `project` key and qualify its child tables as `[[projects.NAME.nodes]]` or `[projects.NAME.remnawave]`. Preserve the exact project names and namespaces. Place panel inventory data alongside the shared file as `NAME.inventory.json`. Keep the existing state volume or native state directories. Version 2 reads only the shared file. Check `projects`, then `validate`, `status`, `plan`, reviewed `apply` and `verify` for each project before resuming scheduled updates.
+
 ## Native installation and node requirements
 
-1. On a Linux controller with Python 3.11+, OpenSSH and [uv](https://docs.astral.sh/uv/), install from the repository root or use `uv tool install ./vpn_scanner_guard-1.1.0-py3-none-any.whl` with a supplied wheel. No Python runtime dependencies. Run as the SSH operator, not with `sudo`.
+1. On a Linux controller with Python 3.11+, OpenSSH and [uv](https://docs.astral.sh/uv/), install from the repository root or use `uv tool install ./vpn_scanner_guard-2.0.0-py3-none-any.whl` with a supplied wheel. No Python runtime dependencies. Run as the SSH operator, not with `sudo`.
 
    ```sh
    uv tool install .
@@ -42,10 +72,10 @@ GitHub Actions tests every push to `main` and publishes the tested Linux amd64 i
    vpn-scanner-guard -p demo init
    ```
 
-2. Edit `~/.config/vpn-scanner-guard/demo/config.toml`. The [template](vpn_guard/example.toml) deliberately fails validation until you supply a real public IPv4 and protected networks. Use a project name of 2–14 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit. Keep the generated namespace stable. Use one controller and one project per node.
+2. Edit `~/.config/vpn-scanner-guard/config.toml`. The [template](vpn_guard/example.toml) deliberately fails validation until you supply a real public IPv4 and protected networks. Use a project name of 2–14 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit. Keep the generated namespace stable. Use one controller and one project per node.
 
    - Add every management, bastion and monitoring IP or network to `protected` (use `/32` and `/128` for individual addresses). An overlap rejects the entire list; this is not a firewall allow rule.
-   - Repeat `[[nodes]]` for each host. `alias` is an existing SSH alias with a pinned host key, `User root`, explicit `IdentityFile` and unattended access without an agent. Never put keys in TOML. `ip` must match the SSH host and a local interface. `domain` must give a valid certificate and HTTP 200 on `https://domain/` when addressed directly at that IP from the node.
+   - Repeat `[[projects.demo.nodes]]` for each host. `alias` is an existing SSH alias with a pinned host key, `User root`, explicit `IdentityFile` and unattended access without an agent. Never put keys in TOML. `ip` must match the SSH host and a local interface. `domain` must give a valid certificate and HTTP 200 on `https://domain/` when addressed directly at that IP from the node.
    - Declare only public services. TCP 443 is required, TCP 80/8443 and UDP 443 are optional. Never share protected ports with SSH, management or monitoring. Optional `containers` lists required running Docker containers. With no container names, standalone mode needs neither Docker, Remnawave nor Hermes.
    - Use Debian/Ubuntu nodes with active, enabled dual-stack UFW, systemd, journald, Python 3, iproute2, iptables/ip6tables, nft, curl, ipset kernel support and permission to create a temporary network namespace. The filter covers new INPUT traffic on the selected ports, **not** Docker-published FORWARD paths. Static mode checks listeners and HTTPS, not VPN tunnel availability.
 
@@ -92,11 +122,11 @@ An agent can run `validate`, `status`, `plan` and `verify` within the authorized
 
 ## Remnawave instead of static nodes
 
-Replace the static config with the layout in [examples/strike-vpn.toml](examples/strike-vpn.toml), adapting the project, namespace, container names and SSH aliases. Do not mix `nodes` and `remnawave`. This integration requires `remna-api -p PROJECT get /api/nodes` returning `response` as a list, a main host running the configured checker container with `/app/xray_config.json`, `nsenter`, curl and working SOCKS routes to every node. It tests each route twice against `https://www.gstatic.com/generate_204`. The service looks for `remna-api` in `~/.local/bin` and the system PATH.
+For a panel-managed project, add the section shown in [examples/strike-vpn.toml](examples/strike-vpn.toml), adapting the project, namespace, container names and SSH aliases. Do not mix `nodes` and `remnawave` within one project. Different projects can use different modes. This integration requires `remna-api -p PROJECT get /api/nodes` returning `response` as a list, a main host running the configured checker container with `/app/xray_config.json`, `nsenter`, curl and working SOCKS routes to every node. It tests each route twice against `https://www.gstatic.com/generate_204`. The service looks for `remna-api` in `~/.local/bin` and the system PATH.
 
 The container does not include your panel adapter. Mount the trusted standalone `remna-api` executable read-only at `/usr/local/bin/remna-api` plus its own configuration and credentials separately. Use an adapter compatible with the image or extend it with its dependencies.
 
-Keep `inventory.json` beside `config.toml` (a symlink to the trusted project inventory also works). It must provide `project`, `main_server.{ip,ssh_alias}`, `ssh_aliases.panel`, `ssh_aliases.nodes` (alias list) and `nodes_meta[alias].{ip,remnawave:{node_uuid,node_name}}`. The IDs, addresses and names must agree with the live panel and SSH configuration.
+Keep `NAME.inventory.json` beside `config.toml` (a symlink to the trusted project inventory also works). It must provide `project`, `main_server.{ip,ssh_alias}`, `ssh_aliases.panel`, `ssh_aliases.nodes` (alias list) and `nodes_meta[alias].{ip,remnawave:{node_uuid,node_name}}`. The IDs, addresses and names must agree with the live panel and SSH configuration.
 
 For an existing format-2 installation, stop the old timer, wait for the service to finish and back up the original state. Copy `manifest.json`, `artifact.json` and `CHECKSUMS` together into the new state directory (`/data/NAME` in Docker). Keep the original project and namespace. Check `status` and `plan`; expect no new installs for an unchanged fleet. Review, apply and verify before enabling the new timer. Do not run two schedulers or resume an old controller with stale state.
 
@@ -106,7 +136,7 @@ Lists come from [C24Be/AS_Network_List](https://github.com/C24Be/AS_Network_List
 
 - `topology_review_required`: inspect `status`. New panel nodes can remain pending while enrolled nodes received updated data. Review the new plan. `config_review_required` and `controller_code_drift` stop updates before distribution.
 - `incomplete_state`, `manifest_hash` or `fleet_artifact_drift`: stop the timer with `systemctl --user disable --now vpn-scanner-guard@demo.timer`, check the service has exited and compare controller and node state. Do not delete checksums to force enrollment.
-- On a failed install or refresh the controller attempts rollback in reverse order. New installs also arm an eight-minute node rollback timer until checks pass. Check `rollback-status.json`, `rollout-plan.json` and `evidence/` in the project directory. For `rollback_incomplete` use the independent console and inspect each failed node. The exact initial backup is `node_backups[NAME]` in the plan. Only after comparing current UFW files against the backup and ruling out intervening edits, run `python3 /exact/backup/path/rollback.py rollback` as root on that node. This restores pre-install files, not a previous list revision. It does not uninstall apt packages. Reconcile state before resuming the timer.
+- On a failed install or refresh the controller attempts rollback in reverse order. New installs also arm an eight-minute node rollback timer until checks pass. Check `rollback-status.json`, `rollout-plan.json` and `evidence/` in the project state directory. For `rollback_incomplete` use the independent console and inspect each failed node. The exact initial backup is `node_backups[NAME]` in the plan. Only after comparing current UFW files against the backup and ruling out intervening edits, run `python3 /exact/backup/path/rollback.py rollback` as root on that node. This restores pre-install files, not a previous list revision. It does not uninstall apt packages. Reconcile state before resuming the timer.
 
 ## Development
 

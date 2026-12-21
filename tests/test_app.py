@@ -40,23 +40,30 @@ class Application(unittest.TestCase):
             cli.init("demo")
         with self.assertRaises(ValueError):
             cli.init("../other")
-        other = Path(cli.init("other")["config"])
-        other.write_text(self.text.replace("demo", "other"))
-        with controller.lock_run(self.p), controller.lock_run(Project.load("other")):
+        with self.assertRaises(FileExistsError):
+            cli.init("other")
+        self.path.write_text(
+            self.text
+            + self.text.replace("demo", "other")
+            .replace("edge1", "edge2")
+            .replace("1.1.1.1", "1.0.0.1")
+        )
+        other = Project.load("other")
+        with controller.lock_run(self.p), controller.lock_run(other):
             with self.assertRaises(BlockingIOError):
                 controller.lock_run(self.p)
-        self.assertNotEqual(self.path.parent, other.parent)
+        self.assertNotEqual(self.p.root, other.root)
         self.assertFalse(cli.status(self.p)["enrolled"])
 
     def test_reject_unsafe_config(self):
         for old, new in (
-            ("demo-guard", "../root"),
+            ("[projects.demo]", '[projects.demo]\nnamespace = "../root"'),
             ("edge1-admin", "-oProxyCommand"),
             ("[443]", "[22,443]"),
             ("[443]", "[443.0]"),
-            ('"demo"', '"other"'),
+            ("projects.demo", "projects.other"),
             ('"192.0.2.8/32"', ""),
-            ("[[nodes]]", "bogus=1\n[[nodes]]"),
+            ("[[projects.demo.nodes]]", "bogus=1\n[[projects.demo.nodes]]"),
         ):
             with self.subTest(new=new), self.assertRaises(ValueError):
                 self.path.write_text(self.text.replace(old, new))
@@ -154,7 +161,11 @@ class Application(unittest.TestCase):
             cli.execute(self.p, args)
         self.assertEqual(controller.accepted(self.p), (m, data))
         self.assertFalse(cli.status(self.p)["review_required"])
-        self.path.write_text(self.text + "\n")
+        self.path.write_text(
+            self.text + "\n# whitespace and another project\n[projects.other]\n"
+        )
+        self.assertFalse(cli.status(Project.load("demo"))["review_required"])
+        self.path.write_text(self.text.replace("edge1", "edge2"))
         with self.assertRaisesRegex(RuntimeError, "config_review_required"):
             controller.refresh(Project.load("demo"))
         (self.p.root / "manifest.json").write_text("{}")

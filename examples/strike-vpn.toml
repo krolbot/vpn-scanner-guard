@@ -1,9 +1,9 @@
-project = "strike-vpn"
+[projects.strike-vpn]
 namespace = "strike-rkn"
 containers = ["remnanode", "caddy"]
 optional_containers = ["caddy-selfsteal"]
 
-[remnawave]
+[projects.strike-vpn.remnawave]
 main_alias = "strike-main-server"
 node_prefix = "strike-vpn-node-"
 checker = "xray-checker"

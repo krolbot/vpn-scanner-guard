@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .build_artifact import artifact, build_targets, rules
 from .guard_common import reject_overlap, validate
-from .project import CODE
+from .project import CODE, Project, config_dir
 
 SSH = [
     "ssh",
@@ -134,7 +134,7 @@ def inspect_fleet(project):
         main = None
     else:
         inventory = json.loads(
-            project.config_path.with_name("inventory.json").read_text()
+            (config_dir() / f"{project.name}.inventory.json").read_text()
         )
         nodes = panel(project)
         aliases = bindings(project, nodes, inventory)
@@ -377,11 +377,7 @@ def refresh(project):
     if any(v["artifact_id"] != previous["artifact_id"] for v in before.values()):
         raise RuntimeError("fleet_artifact_drift")
     baseline = probes(project, targets)
-    if (
-        not project.config_path.is_file()
-        or hashlib.sha256(project.config_path.read_bytes()).hexdigest()
-        != project.fingerprint
-    ):
+    if Project.load(project.name).fingerprint != project.fingerprint:
         raise RuntimeError("config_review_required")
     done = []
     reports = []

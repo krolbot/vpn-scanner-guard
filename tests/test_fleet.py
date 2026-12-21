@@ -56,9 +56,7 @@ class Fleet(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
-        config = root / "config.toml"
-        config.write_bytes(b"project='lab'")
-        fingerprint = hashlib.sha256(config.read_bytes()).hexdigest()
+        fingerprint = "lab-section"
         manifest = json.dumps(
             {
                 "format": 3,
@@ -101,7 +99,9 @@ class Fleet(unittest.TestCase):
                 probes=lambda p, ts: {"route_count": len(ts)},
                 send_data=send,
             ),
-            patch("builtins.print"),
+            patch.object(
+                c.Project, "load", return_value=SimpleNamespace(fingerprint=fingerprint)
+            ),
         ):
             with self.assertRaisesRegex(
                 RuntimeError, "postcheck" if fail else "topology_review_required"
@@ -112,7 +112,6 @@ class Fleet(unittest.TestCase):
                         name="lab",
                         namespace="lab-guard",
                         fingerprint=fingerprint,
-                        config_path=config,
                     )
                 )
         return root, calls
