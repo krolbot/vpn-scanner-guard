@@ -21,15 +21,19 @@ def call(*args, expected=0):
     assert p.returncode == expected, p
     return json.loads(p.stdout)
 
-assert call("projects")["projects"] == []
+path = Path("/config/config.toml")
+path.touch(mode=0o600)
 text = call("template")["template"].replace("203.0.113.10", "1.1.1.1").replace("protected = []", 'protected = ["192.0.2.8/32"]')
-for name in ("demo", "second"):
-    directory = Path("/config", name)
-    directory.mkdir(mode=0o700)
-    (directory / "config.toml").touch(mode=0o600)
-    (directory / "config.toml").write_text(text)
-    if name == "demo":
-        assert call("validate")["namespace"] == "demo-guard"
+path.write_text(text)
+first = call("validate")
+assert first["namespace"] == "demo-guard"
+second = call("-p", "second", "template")["template"].replace("203.0.113.10", "1.0.0.1").replace("edge1", "edge2").replace("protected = []", 'protected = ["192.0.2.8/32"]')
+tmp = path.with_suffix(".tmp")
+tmp.touch(mode=0o600)
+tmp.write_text(text + "\n" + second)
+tmp.replace(path)
+assert call("projects")["projects"] == ["demo", "second"]
+assert call("-p", "demo", "validate") == first
 assert call("status", expected=1)["reason"] == "select_project"
 assert not call("-p", "second", "status")["enrolled"]
 PY
