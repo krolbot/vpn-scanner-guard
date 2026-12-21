@@ -5,6 +5,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import tomllib
 from importlib.metadata import version
 from pathlib import Path
@@ -12,7 +13,7 @@ from urllib.error import URLError
 
 from . import controller, rollout
 from .guard_common import digest
-from .project import CODE, Project, project_dir
+from .project import CODE, Project, project_dir, projects, select_project, template
 
 
 def init(name):
@@ -20,7 +21,7 @@ def init(name):
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     config = root / "config.toml"
     config.touch(mode=0o600, exist_ok=False)
-    config.write_text((CODE / "example.toml").read_text().replace("@project@", name))
+    config.write_text(f'project = "{name}"\nnamespace = "{name}-guard"\n' + template())
     return {
         "config": str(config),
         "next": "Replace the example addresses, alias and TLS name, then run validate.",
@@ -107,7 +108,7 @@ def execute(project, args):
     if args.command == "verify":
         return verify(project)
     if args.command == "refresh":
-        return controller.refresh(project)
+        return refresh(project)
     if args.command not in ("plan", "apply"):
         raise ValueError("unknown_command")
     plan = rollout.plan(project)
@@ -157,26 +158,99 @@ def failure(exc):
     return type(exc).__name__
 
 
+def refresh(project):
+    try:
+        return controller.refresh(project)
+    except (Exception, KeyboardInterrupt) as exc:
+        controller.save(
+            project,
+            "refresh-failure.json",
+            {
+                "reason": failure(exc),
+                "failed_utc": datetime.datetime.now(datetime.UTC).isoformat(),
+            },
+        )
+        raise
+
+
 def run(args):
+    if args.command == "projects":
+        return {"projects": projects()}
     if args.command == "units":
         return units()
     if args.command == "init":
         return init(args.project)
     project = Project.load(args.project)
     with controller.lock_run(project):
+        return execute(project, args)
+
+
+def tick(name, now):
+    project = Project.load(name)
+    with controller.lock_run(project):
+        state = status(project)
+        info = {"config_hash": project.fingerprint}
+        if not state["enrolled"]:
+            return dict(info, state="awaiting_approval")
+        if state["review_required"]:
+            return dict(info, state="review_required")
+        # Spread projects over the same UTC window as the native timer.
+        slot = now.replace(
+            hour=3, minute=17, second=0, microsecond=0
+        ) + datetime.timedelta(seconds=int(project.fingerprint[:8], 16) % (4 * 3600))
+        if now < slot:
+            slot -= datetime.timedelta(days=1)
+        last = datetime.datetime.fromtimestamp(
+            (project.root / "manifest.json").stat().st_mtime, datetime.UTC
+        )
+        for key, stamp in (
+            ("last_refresh", "last_checked_utc"),
+            ("last_failure", "failed_utc"),
+        ):
+            if key in state:
+                last = max(last, datetime.datetime.fromisoformat(state[key][stamp]))
+        if last < slot:
+            result = refresh(project)
+            return dict(info, state="refreshed", revision=result["revision"])
+        if "last_failure" in state and last == datetime.datetime.fromisoformat(
+            state["last_failure"]["failed_utc"]
+        ):
+            return dict(
+                info, state="refresh_failed", reason=state["last_failure"]["reason"]
+            )
+        return dict(info, state="ready")
+
+
+def serve():
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    previous = {}
+    while not stop.is_set():
         try:
-            return execute(project, args)
-        except (Exception, KeyboardInterrupt) as exc:
-            if args.command == "refresh":
-                controller.save(
-                    project,
-                    "refresh-failure.json",
-                    {
-                        "reason": failure(exc),
-                        "failed_utc": datetime.datetime.now(datetime.UTC).isoformat(),
-                    },
-                )
-            raise
+            names = projects()
+        except OSError as exc:
+            print(
+                json.dumps({"state": "discovery_failed", "reason": failure(exc)}),
+                flush=True,
+            )
+            return 1
+        for name in previous.keys() - set(names):
+            print(json.dumps({"project": name, "state": "removed"}), flush=True)
+            del previous[name]
+        for name in names:
+            if stop.is_set():
+                break
+            try:
+                event = tick(name, datetime.datetime.now(datetime.UTC))
+            except BlockingIOError:
+                continue
+            except Exception as exc:
+                event = {"state": "error", "reason": failure(exc)}
+            if previous.get(name) != event:
+                print(json.dumps({"project": name, **event}), flush=True)
+                previous[name] = event
+        stop.wait(30)
+    return 0
 
 
 def terminate(signum, frame):
@@ -206,10 +280,13 @@ def main():
         "--json", action="store_true", help="emit one compact JSON result"
     )
     parser.add_argument(
-        "-p", "--project", help="project name (required except for units)"
+        "-p", "--project", help="project name (optional for a single config)"
     )
     commands = parser.add_subparsers(dest="command", required=True)
     for name, description in {
+        "template": "print a project TOML template to stdout",
+        "projects": "list configured projects",
+        "serve": "watch projects and refresh enrolled nodes daily",
         "init": "create a private example config without contacting nodes",
         "validate": "check config syntax and policy offline",
         "status": "read local enrollment and last results, not live health",
@@ -230,10 +307,27 @@ def main():
                 help="digest from a reviewed plan",
             )
     args = parser.parse_args()
+    if (
+        args.command in ("template", "units", "projects", "serve")
+        and args.project is not None
+    ):
+        parser.error("this command does not accept a project")
+    if args.command == "init" and not args.project:
+        parser.error("init requires -p NAME")
+    if args.command == "template":
+        print(
+            json.dumps({"ok": True, "template": template()})
+            if args.json
+            else template().rstrip()
+        )
+        return 0
+    if args.command == "serve":
+        return serve()
     result = {"command": args.command, "project": args.project}
     try:
-        if (args.command == "units") != (args.project is None):
-            raise ValueError("project_required_except_for_units")
+        if args.command not in ("units", "projects"):
+            args.project = select_project(args.project)
+            result["project"] = args.project
         result["ok"] = True
         result.update(run(args))
     except (Exception, KeyboardInterrupt) as exc:

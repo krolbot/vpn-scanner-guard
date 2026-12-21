@@ -56,11 +56,14 @@ class Fleet(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
+        config = root / "config.toml"
+        config.write_bytes(b"project='lab'")
+        fingerprint = hashlib.sha256(config.read_bytes()).hexdigest()
         manifest = json.dumps(
             {
                 "format": 3,
                 "namespace": "lab-guard",
-                "config_hash": "test",
+                "config_hash": fingerprint,
                 "project": "lab",
                 "targets": active,
                 "protected_inventory_hash": "hash",
@@ -105,7 +108,11 @@ class Fleet(unittest.TestCase):
             ):
                 c.refresh(
                     SimpleNamespace(
-                        root=root, name="lab", namespace="lab-guard", fingerprint="test"
+                        root=root,
+                        name="lab",
+                        namespace="lab-guard",
+                        fingerprint=fingerprint,
+                        config_path=config,
                     )
                 )
         return root, calls

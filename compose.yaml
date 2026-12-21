@@ -1,0 +1,19 @@
+services:
+  guard:
+    image: ghcr.io/krolbot/vpn-scanner-guard:latest
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 15m
+    volumes:
+      - ./config:/config:ro
+      - ./ssh:/home/guard/.ssh:ro
+      - state:/data
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
+volumes:
+  state:
