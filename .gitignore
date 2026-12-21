@@ -1,0 +1,6 @@
+*
+!/.gitignore
+!/*.py
+!/*.service
+!/*.timer
+!/README.md
