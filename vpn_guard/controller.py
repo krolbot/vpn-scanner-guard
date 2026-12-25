@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-from .build_artifact import artifact, build_targets, rules
+from .build_artifact import artifact, build_targets, node_code, rules
 from .guard_common import reject_overlap, validate
 from .project import CODE, Project, config_dir
 
@@ -300,7 +300,14 @@ def probes(project, targets):
     return response
 
 
-def remote_verify(project, t):
+def stale_code(project, result):
+    return any(
+        result["script_hashes"][path] != hashlib.sha256(text.encode()).hexdigest()
+        for path, (text, _) in node_code(project).items()
+    )
+
+
+def remote_verify(project, t, *, code=True):
     result = json.loads(
         invoke(
             SSH + [t["alias"], "python3 -"],
@@ -316,16 +323,8 @@ def remote_verify(project, t):
         raise RuntimeError("container_health")
     if result["policy"] != t["policy"]:
         raise RuntimeError("node_policy_drift")
-    expected = {
-        f"/usr/local/libexec/{project.namespace}-apply": "node_apply.py",
-        f"/usr/local/lib/{project.namespace}/guard_common.py": "guard_common.py",
-    }
-    for remote, local in expected.items():
-        if (
-            result["script_hashes"][remote]
-            != hashlib.sha256(project.script(local).encode()).hexdigest()
-        ):
-            raise RuntimeError("node_code_drift")
+    if code and stale_code(project, result):
+        raise RuntimeError("node_code_drift")
     check_listeners(t, result)
     for f in (4, 6):
         if result["rules"][str(f)] != rules(project, f, t["policy"]):

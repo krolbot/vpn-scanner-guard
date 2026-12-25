@@ -132,11 +132,19 @@ Keep `NAME.inventory.json` beside `config.toml` (a symlink to the trusted projec
 
 For an existing format-2 installation, stop the old timer, wait for the service to finish and back up the original state. Copy `manifest.json`, `artifact.json` and `CHECKSUMS` together into the new state directory (`/data/NAME` in Docker). Keep the original project and namespace. Check `status` and `plan`; expect no new installs for an unchanged fleet. Review, apply and verify before enabling the new timer. Do not run two schedulers or resume an old controller with stale state.
 
+## Automatic updates
+
+On by default. At start and then daily, `serve` (and `refresh` under systemd) installs the latest GitHub release of this repository into `.runtime` beside the state (`/data/.runtime` in Docker, which therefore stays read-only) and restarts into it. The wheel is accepted only from this repository's release assets, with a matching `SHA256SUMS` entry, safe archive paths and a successful import test; the two newest versions are kept. Releases are published by the workflow when `pyproject.toml` gets a new version. A running image never downgrades: an image newer than `.runtime` wins.
+
+After an update the controller accepts its own new code without review when the configuration is unchanged. It reinstalls the two node-side files (`*-apply` and `guard_common.py`) on enrolled nodes one at a time: the old files are backed up under `/root/vpn-ops-backups/NAMESPACE-code-*`, the node's own `verify` must pass, and any failure restores them. Rules, sets and lists are not rewritten by this step. A new node install, a configuration edit or a changed listener still waits for `plan` and `apply`.
+
+Set `VPN_GUARD_AUTO_UPDATE=0` to turn all of this off. Update failures appear as `update_failed` events and in the `refresh` result; they never block the list refresh.
+
 ## Updates and recovery
 
 Lists come from [C24Be/AS_Network_List](https://github.com/C24Be/AS_Network_List), pinned to one commit per download. Only the two blacklist text files are parsed. The controller checks hashes, network families, public ranges, prefix sizes, counts and protected networks. Both lists are required. Changes outside 0.5–2× the previous counts are rejected. A listed network can include legitimate users: review source coverage before installation.
 
-- `topology_review_required`: inspect `status`. New panel nodes can remain pending while enrolled nodes received updated data. Review the new plan. `config_review_required` and `controller_code_drift` stop updates before distribution.
+- `topology_review_required`: inspect `status`. New panel nodes can remain pending while enrolled nodes received updated data. Review the new plan. `config_review_required` stops updates before distribution; `controller_code_drift` does too when automatic updates are off.
 - `incomplete_state`, `manifest_hash` or `fleet_artifact_drift`: stop the timer with `systemctl --user disable --now vpn-scanner-guard@demo.timer`, check the service has exited and compare controller and node state. Do not delete checksums to force enrollment.
 - On a failed install or refresh the controller attempts rollback in reverse order. New installs also arm an eight-minute node rollback timer until checks pass. Check `rollback-status.json`, `rollout-plan.json` and `evidence/` in the project state directory. For `rollback_incomplete` use the independent console and inspect each failed node. The exact initial backup is `node_backups[NAME]` in the plan. Only after comparing current UFW files against the backup and ruling out intervening edits, run `python3 /exact/backup/path/rollback.py rollback` as root on that node. This restores pre-install files, not a previous list revision. It does not uninstall apt packages. Reconcile state before resuming the timer.
 
