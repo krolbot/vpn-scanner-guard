@@ -10,7 +10,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .build_artifact import artifact, payload
+from .build_artifact import artifact, node_code, payload
 from .controller import (
     SSH,
     STATE,
@@ -22,6 +22,7 @@ from .controller import (
     probes,
     remote_verify,
     save,
+    stale_code,
     widen,
 )
 from .guard_common import digest, validate
@@ -83,6 +84,7 @@ def plan(project):
         raise RuntimeError("review_removed_target")
     candidate = topology(previous, protected) if previous else artifact(protected)
     packages = {}
+    upgrades = {}
     backups = {}
     before = {}
     coverage = {}
@@ -93,9 +95,17 @@ def plan(project):
         if row["installed"]:
             if not previous or not same_node(known.get(t["uuid"]), t):
                 raise RuntimeError("unrecognized_installation")
-            v = remote_verify(project, t)
+            v = remote_verify(project, t, code=False)
             if v["artifact_id"] != previous["artifact_id"]:
                 raise RuntimeError("fleet_artifact_drift")
+            if stale_code(project, v):
+                folder = (
+                    f"{project.namespace}-code-{digest(node_hashes(project))[:16]}"
+                    f"-{len(row['backup_names'])}"
+                )
+                if folder in row["backup_names"]:
+                    raise RuntimeError("backup_collision")
+                upgrades[k] = "/root/vpn-ops-backups/" + folder
             if k in old.get("node_backups", {}):
                 backups[k] = old["node_backups"][k]
         else:
@@ -144,6 +154,8 @@ def plan(project):
         + (["checker routes"] if project.panel else []),
         targets=targets + [known[u] for u in sorted(suspended & known.keys())],
         unavailable=[n["node"] for n in unavailable],
+        node_code=node_hashes(project),
+        node_upgrades=upgrades,
         files=code_hashes(),
         node_backups=backups,
         protected_inventory_hash=candidate["protected_hash"],
@@ -171,6 +183,37 @@ def rebind(project, t, previous, candidate):
     )
     if v["artifact_id"] != candidate["artifact_id"]:
         raise RuntimeError("rebind_failed")
+
+
+def node_hashes(project):
+    return {
+        path: hashlib.sha256(text.encode()).hexdigest()
+        for path, (text, _) in node_code(project).items()
+    }
+
+
+def upgrade(project, t, action, backup):
+    request = {
+        "action": action,
+        "backup": backup,
+        "files": {
+            path: {"content": base64.b64encode(text.encode()).decode(), "mode": mode}
+            for path, (text, mode) in node_code(project).items()
+        },
+    }
+    result = json.loads(
+        invoke(
+            SSH
+            + [
+                t["alias"],
+                "python3 -c " + shlex.quote(project.script("upgrade_node.py")),
+            ],
+            json.dumps(request),
+            timeout=150,
+        )
+    )
+    if not result.get("upgraded" if action == "upgrade" else "restored"):
+        raise RuntimeError("node_upgrade")
 
 
 def install(project, t, p):
@@ -215,6 +258,7 @@ def apply(project, manifest, packages, previous, candidate, rows):
         t for t in manifest["targets"] if t["node"] not in manifest["unavailable"]
     ]
     changed = []
+    upgraded = []
     reports = []
     evidence = project.root / "evidence"
     evidence.mkdir(mode=0o700, exist_ok=True)
@@ -229,6 +273,9 @@ def apply(project, manifest, packages, previous, candidate, rows):
         for t in sorted(targets, key=lambda t: t["node"] not in packages):
             k = t["node"]
             proof = None
+            if k in manifest["node_upgrades"]:
+                upgraded.append(t)
+                upgrade(project, t, "upgrade", manifest["node_upgrades"][k])
             if k in packages:
                 invoke(SSH + [t["alias"], "test ! -e " + packages[k]["backup"]])
                 changed.append(t)
@@ -282,7 +329,8 @@ def apply(project, manifest, packages, previous, candidate, rows):
                 artifact_id=after["artifact_id"],
             )
             reports.append(report)
-        if (lambda f: (f[0], widen(f[1], previous, f[3])))(inspect_fleet(project)) != (
+        live, fresh, _, down = inspect_fleet(project)
+        if (live, widen(fresh, previous, down)) != (
             targets,
             candidate["protected"],
         ) or probes(project, targets)["route_count"] != manifest["checker_routes"]:
@@ -312,6 +360,11 @@ def apply(project, manifest, packages, previous, candidate, rows):
                     rebind(project, t, candidate, previous)
             except Exception:
                 failed.append(k)
+        for t in reversed(upgraded):
+            try:
+                upgrade(project, t, "restore", manifest["node_upgrades"][t["node"]])
+            except Exception:
+                failed.append(t["node"])
         for name in STATE:
             if previous:
                 shutil.copy2(backup / name, project.root / name)

@@ -1,0 +1,69 @@
+"""Swap the two node-side controller files; undo on a failed self-check."""
+
+import base64
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+request = json.load(sys.stdin)
+backup = pathlib.Path(request["backup"])
+
+
+@contextlib.contextmanager
+def locked():
+    with open("/run/lock/@namespace@.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def put(path, data, mode):
+    target = pathlib.Path(path)
+    temporary = target.with_name("." + target.name + ".new")
+    temporary.write_bytes(data)
+    temporary.chmod(mode)
+    os.replace(temporary, target)
+
+
+def saved(path):
+    return backup / hashlib.sha256(path.encode()).hexdigest()[:16]
+
+
+def restore():
+    with locked():
+        for path, info in request["files"].items():
+            put(path, saved(path).read_bytes(), info["mode"])
+
+
+def healthy():
+    # The node tool takes the same lock, so it must run unlocked.
+    check = subprocess.run(
+        ["python3", "/usr/local/libexec/@namespace@-apply", "verify"],
+        capture_output=True,
+        timeout=90,
+        check=False,
+    )
+    return check.returncode == 0
+
+
+if request["action"] == "restore":
+    restore()
+    print(json.dumps({"restored": healthy()}))
+    raise SystemExit(0)
+with locked():
+    backup.mkdir(mode=0o700, parents=True)
+    for path in request["files"]:
+        saved(path).write_bytes(pathlib.Path(path).read_bytes())
+    for path, info in request["files"].items():
+        put(path, base64.b64decode(info["content"]), info["mode"])
+try:
+    if not healthy():
+        raise RuntimeError("node_self_check")
+except BaseException:
+    restore()
+    raise
+print(json.dumps({"upgraded": True, "backup": str(backup)}))

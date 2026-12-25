@@ -12,7 +12,7 @@ from pathlib import Path
 from subprocess import run
 from vpn_guard.project import CODE
 
-assert len(list((CODE / "remote").glob("*.py.in"))) == 7
+assert len(list((CODE / "remote").glob("*.py.in"))) == 8
 assert not list(CODE.rglob("*.json"))
 assert not (CODE / "config.toml").exists()
 
@@ -40,5 +40,6 @@ PY
 sleep 32
 docker logs "$cid"
 test "$(docker logs "$cid" | grep -c 'awaiting_approval')" -eq 2
+docker logs "$cid" | grep -q '"state": "update_failed"'
 docker stop --time 5 "$cid" >/dev/null
 test "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" = 0

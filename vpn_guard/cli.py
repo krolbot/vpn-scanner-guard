@@ -11,7 +11,7 @@ from importlib.metadata import version
 from pathlib import Path
 from urllib.error import URLError
 
-from . import controller, rollout
+from . import controller, rollout, update
 from .guard_common import digest
 from .project import CODE, Project, config_dir, read_projects, template
 
@@ -133,6 +133,7 @@ def execute(project, args):
             protected=manifest["protected_count"],
             checker_routes=manifest["checker_routes"],
             unavailable=manifest["unavailable"],
+            node_upgrades=sorted(manifest["node_upgrades"]),
             listeners={
                 t["node"]: {k: t["policy"][k] for k in ("tcp", "udp")}
                 for t in manifest["targets"]
@@ -167,9 +168,38 @@ def failure(exc):
     return type(exc).__name__
 
 
+def reaccept(project, reason="controller_code_drift"):
+    """Accept this release's own code; config, topology and new nodes need a human."""
+    manifest, previous = controller.accepted(project, review=True)
+    if (
+        not update.enabled()
+        or manifest.get("config_hash") != project.fingerprint
+        or (
+            reason == "controller_code_drift"
+            and manifest["files"] == controller.code_hashes()
+        )
+    ):
+        raise RuntimeError("review_required")
+    plan = rollout.plan(project)
+    if (
+        plan[1]
+        or plan[3]["artifact_id"] != previous["artifact_id"]
+        or sorted(plan[0]["targets"], key=lambda t: t["uuid"])
+        != sorted(manifest["targets"], key=lambda t: t["uuid"])
+    ):
+        raise RuntimeError("review_required")
+    rollout.apply(project, *plan)
+
+
 def refresh(project):
     try:
-        return controller.refresh(project)
+        try:
+            return controller.refresh(project)
+        except RuntimeError as exc:
+            if str(exc) not in ("controller_code_drift", "node_code_drift"):
+                raise
+            reaccept(project, str(exc))
+            return controller.refresh(project)
     except (Exception, KeyboardInterrupt) as exc:
         controller.save(
             project,
@@ -201,7 +231,23 @@ def tick(project, now):
         if not state["enrolled"]:
             return dict(info, state="awaiting_approval")
         if state["review_required"]:
-            return dict(info, state="review_required")
+            recent = state.get("last_failure")
+            if recent and now - datetime.datetime.fromisoformat(
+                recent["failed_utc"]
+            ) < datetime.timedelta(hours=1):
+                return dict(info, state="review_required", reason=recent["reason"])
+            try:
+                reaccept(project)
+            except (Exception, KeyboardInterrupt) as exc:
+                reason = failure(exc)
+                if reason != "review_required":
+                    controller.save(
+                        project,
+                        "refresh-failure.json",
+                        {"reason": reason, "failed_utc": now.isoformat()},
+                    )
+                return dict(info, state="review_required", reason=reason)
+            state = status(project)
         # Spread projects over the same UTC window as the native timer.
         slot = now.replace(
             hour=3, minute=17, second=0, microsecond=0
@@ -229,12 +275,32 @@ def tick(project, now):
         return dict(info, state="ready")
 
 
+def self_update():
+    """Install a newer release and restart into it; return an event only on failure."""
+    if not update.enabled():
+        return None
+    try:
+        if update.install():
+            update.activate()
+    except (Exception, KeyboardInterrupt) as exc:
+        return {"state": "update_failed", "reason": failure(exc)}
+    return None
+
+
 def serve():
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     previous = {}
     error = None
+    update_due = datetime.datetime.now(datetime.UTC)
+    update_error = None
     while not stop.is_set():
+        if datetime.datetime.now(datetime.UTC) >= update_due:
+            update_due += datetime.timedelta(days=1)
+            event = self_update()
+            if event and event != update_error:
+                print(json.dumps(event), flush=True)
+            update_error = event
         try:
             projects = read_projects()
         except (OSError, ValueError) as exc:
@@ -324,6 +390,7 @@ def main():
                 metavar="SHA256",
                 help="digest from a reviewed plan",
             )
+    update.activate()
     args = parser.parse_args()
     if args.command in ("units", "projects", "serve") and args.project is not None:
         parser.error("this command does not accept a project")
@@ -342,6 +409,8 @@ def main():
             )
             return 0
         result["ok"] = True
+        if args.command == "refresh" and (event := self_update()):
+            result["update"] = event["reason"]
         result.update(run(args))
     except (Exception, KeyboardInterrupt) as exc:
         result.update(ok=False, reason=failure(exc))

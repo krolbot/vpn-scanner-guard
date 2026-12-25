@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "vpn-scanner-guard"
-version = "2.1.0"
+version = "2.2.0"
 description = "Review and refresh source network filters on UFW nodes over SSH"
 readme = {text = "SSH controller for UFW nodes. Run vpn-scanner-guard template for a sample project.", content-type = "text/plain"}
 requires-python = ">=3.11"

@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 concurrency:
@@ -45,3 +45,16 @@ jobs:
             docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:latest"
             docker push "$IMAGE:latest"
           fi
+      - name: Publish the release wheel for automatic updates
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib;print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) == "$GITHUB_SHA" ]] || exit 0
+          ! gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || exit 0
+          python3 -m pip wheel --no-deps --wheel-dir dist .
+          (cd dist && sha256sum -- *.whl > SHA256SUMS)
+          gh release create "v$version" dist/*.whl dist/SHA256SUMS -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "v$version" --latest \
+            --notes "Installed automatically by running controllers; checksum in SHA256SUMS."

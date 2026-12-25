@@ -120,9 +120,8 @@ def pack(content, mode=0o600):
     return {"content": base64.b64encode(content.encode()).decode(), "mode": mode}
 
 
-def payload(project, pre, data, policy):
-    rsyslog = pre["rsyslog_active"]["out"].strip() == "active"
-    filetext = {
+def node_code(project):
+    return {
         f"/usr/local/lib/{project.namespace}/guard_common.py": (
             project.script("guard_common.py"),
             0o644,
@@ -131,6 +130,13 @@ def payload(project, pre, data, policy):
             project.script("node_apply.py"),
             0o700,
         ),
+    }
+
+
+def payload(project, pre, data, policy):
+    rsyslog = pre["rsyslog_active"]["out"].strip() == "active"
+    filetext = {
+        **node_code(project),
         f"/etc/{project.namespace}/artifact.json": (
             json.dumps(data, indent=2) + "\n",
             0o600,
