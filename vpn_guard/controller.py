@@ -3,6 +3,7 @@
 import datetime
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -79,9 +80,16 @@ def panel(project):
     for key in ("uuid", "name", "address"):
         if len({n[key] for n in nodes}) != len(nodes):
             raise ValueError("ambiguous_fleet")
-    if any(n["isDisabled"] or n["isConnecting"] or not n["isConnected"] for n in nodes):
+    down = [
+        n for n in nodes if n["isDisabled"] or n["isConnecting"] or not n["isConnected"]
+    ]
+    if len(down) == len(nodes):
         raise RuntimeError("panel_health")
-    return sorted(nodes, key=lambda n: n["uuid"])
+    serving = [n for n in nodes if n not in down]
+    return sorted(serving, key=lambda n: n["uuid"]), sorted(
+        ({"uuid": n["uuid"], "node": n["name"], "address": n["address"]} for n in down),
+        key=lambda n: n["uuid"],
+    )
 
 
 def bindings(project, nodes, inventory):
@@ -132,11 +140,12 @@ def inspect_fleet(project):
         nodes = [dict(n, uuid=n["alias"], address=n["ip"]) for n in project.nodes]
         aliases = {n["uuid"]: n["alias"] for n in nodes}
         main = None
+        unavailable = []
     else:
         inventory = json.loads(
             (config_dir() / f"{project.name}.inventory.json").read_text()
         )
-        nodes = panel(project)
+        nodes, unavailable = panel(project)
         aliases = bindings(project, nodes, inventory)
         main = inventory["main_server"]["ip"]
         endpoint(project.panel["main_alias"], main)
@@ -179,11 +188,20 @@ def inspect_fleet(project):
     with ThreadPoolExecutor(4) as pool:
         rows = list(pool.map(inspect, nodes))
     targets, protected = build_targets(project, rows, nodes, main)
+    # A node the panel reports down keeps its address protected but is never touched.
+    protected = sorted(
+        set(protected)
+        | {
+            str(ipaddress.ip_network(a[4][0], strict=False))
+            for n in unavailable
+            for a in socket.getaddrinfo(n["address"], None)
+        }
+    )
     if len({t["ip"] for t in targets}) != len(nodes):
         raise RuntimeError("duplicate_endpoint")
     for t, row in zip(targets, rows):
         check_listeners(t, row)
-    return targets, protected, {r["node"]: r for r in rows}
+    return targets, protected, {r["node"]: r for r in rows}, unavailable
 
 
 def check_listeners(t, row):
@@ -200,7 +218,15 @@ def check_listeners(t, row):
         raise RuntimeError("listener_missing")
 
 
-def enrolled(accepted, live):
+def widen(protected, previous, unavailable):
+    """An incomplete fleet never narrows protection: addresses it hides stay protected."""
+    return sorted(
+        set(protected) | set(previous["protected"] if previous and unavailable else ())
+    )
+
+
+def enrolled(accepted, live, unavailable=()):
+    suspended = {n["uuid"] for n in unavailable}
     old = {t["uuid"]: t for t in accepted}
     if (
         not old
@@ -217,7 +243,7 @@ def enrolled(accepted, live):
         if old[t["uuid"]] != t:
             raise RuntimeError("review_changed_target")
         active.append(t)
-    if len(active) != len(old):
+    if len(active) + len(suspended & old.keys()) != len(old):
         raise RuntimeError("review_removed_target")
     return active, pending
 
@@ -367,8 +393,9 @@ def accepted(project, *, review=False):
 
 def refresh(project):
     manifest, previous = accepted(project)
-    live, protected, _ = inspect_fleet(project)
-    targets, pending = enrolled(manifest["targets"], live)
+    live, fresh, _, unavailable = inspect_fleet(project)
+    protected = widen(fresh, previous, unavailable)
+    targets, pending = enrolled(manifest["targets"], live, unavailable)
     candidate = artifact(previous["protected"], previous)
     # Additional approved inventory addresses must be safe even before enrollment.
     reject_overlap(previous["lists"], protected)
@@ -392,7 +419,7 @@ def refresh(project):
                     "counts": after["counts"],
                 }
             )
-        if inspect_fleet(project)[:2] != (live, protected):
+        if inspect_fleet(project)[:2] != (live, fresh):
             raise RuntimeError("topology_changed_during_run")
         final = probes(project, targets)
         if final["route_count"] != baseline["route_count"]:
@@ -424,6 +451,7 @@ def refresh(project):
         "source_counts": {f: len(v) for f, v in candidate["lists"].items()},
         "code_self_update": False,
         "pending_enrollment": pending,
+        "unavailable": [n["node"] for n in unavailable],
         "topology_review": protected != previous["protected"],
     }
     save(project, "refresh-status.json", report)

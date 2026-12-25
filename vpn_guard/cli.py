@@ -87,8 +87,9 @@ def status(project):
 
 def verify(project):
     manifest, data = controller.accepted(project)
-    live, protected, _ = controller.inspect_fleet(project)
-    targets, pending = controller.enrolled(manifest["targets"], live)
+    live, fresh, _, unavailable = controller.inspect_fleet(project)
+    protected = controller.widen(fresh, data, unavailable)
+    targets, pending = controller.enrolled(manifest["targets"], live, unavailable)
     if pending or protected != data["protected"]:
         raise RuntimeError("topology_review_required")
     for target in targets:
@@ -96,7 +97,11 @@ def verify(project):
         if result["artifact_id"] != data["artifact_id"]:
             raise RuntimeError("fleet_artifact_drift")
     checks = controller.probes(project, targets)
-    return dict(summary(manifest, data), checker_routes=checks["route_count"])
+    return dict(
+        summary(manifest, data),
+        checker_routes=checks["route_count"],
+        unavailable=[n["node"] for n in unavailable],
+    )
 
 
 def execute(project, args):
@@ -127,6 +132,7 @@ def execute(project, args):
             aliases={t["node"]: t["alias"] for t in manifest["targets"]},
             protected=manifest["protected_count"],
             checker_routes=manifest["checker_routes"],
+            unavailable=manifest["unavailable"],
             listeners={
                 t["node"]: {k: t["policy"][k] for k in ("tcp", "udp")}
                 for t in manifest["targets"]
