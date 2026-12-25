@@ -22,8 +22,18 @@ from .controller import (
     probes,
     remote_verify,
     save,
+    widen,
 )
 from .guard_common import digest, validate
+
+# Re-addressing keeps an enrolled node: its rules depend on ports, not its address.
+ENDPOINT = ("ip", "address", "domains", "tls_checks")
+
+
+def same_node(old, new):
+    return bool(old) and all(
+        old.get(k) == new.get(k) for k in old.keys() | new.keys() if k not in ENDPOINT
+    )
 
 
 def topology(previous, protected):
@@ -63,11 +73,13 @@ def check_new(project, row):
 
 def plan(project):
     old, previous = accepted(project, review=True)
-    targets, protected, rows = inspect_fleet(project)
+    targets, protected, rows, unavailable = inspect_fleet(project)
     known = {t["uuid"]: t for t in old.get("targets", [])}
     if previous and (not known or len(known) != len(old["targets"])):
         raise ValueError("invalid_enrollment")
-    if set(known) - {t["uuid"] for t in targets}:
+    protected = widen(protected, previous, unavailable)
+    suspended = {n["uuid"] for n in unavailable}
+    if set(known) - {t["uuid"] for t in targets} - suspended:
         raise RuntimeError("review_removed_target")
     candidate = topology(previous, protected) if previous else artifact(protected)
     packages = {}
@@ -79,7 +91,7 @@ def plan(project):
         row = rows[k]
         coverage[k] = cover(t)
         if row["installed"]:
-            if not previous or known.get(t["uuid"]) != t:
+            if not previous or not same_node(known.get(t["uuid"]), t):
                 raise RuntimeError("unrecognized_installation")
             v = remote_verify(project, t)
             if v["artifact_id"] != previous["artifact_id"]:
@@ -130,7 +142,8 @@ def plan(project):
             "HTTPS",
         ]
         + (["checker routes"] if project.panel else []),
-        targets=targets,
+        targets=targets + [known[u] for u in sorted(suspended & known.keys())],
+        unavailable=[n["node"] for n in unavailable],
         files=code_hashes(),
         node_backups=backups,
         protected_inventory_hash=candidate["protected_hash"],
@@ -198,7 +211,9 @@ def undo_install(project, t, p):
 
 
 def apply(project, manifest, packages, previous, candidate, rows):
-    targets = manifest["targets"]
+    targets = [
+        t for t in manifest["targets"] if t["node"] not in manifest["unavailable"]
+    ]
     changed = []
     reports = []
     evidence = project.root / "evidence"
@@ -267,10 +282,10 @@ def apply(project, manifest, packages, previous, candidate, rows):
                 artifact_id=after["artifact_id"],
             )
             reports.append(report)
-        if (
-            inspect_fleet(project)[:2] != (targets, candidate["protected"])
-            or probes(project, targets)["route_count"] != manifest["checker_routes"]
-        ):
+        if (lambda f: (f[0], widen(f[1], previous, f[3])))(inspect_fleet(project)) != (
+            targets,
+            candidate["protected"],
+        ) or probes(project, targets)["route_count"] != manifest["checker_routes"]:
             raise RuntimeError("fleet_postcheck")
         save(project, "rollout-verified.json", reports)
         save(project, "artifact.json", candidate)

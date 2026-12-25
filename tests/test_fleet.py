@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from vpn_guard import controller as c
+from vpn_guard import rollout
 
 
 class Fleet(unittest.TestCase):
@@ -28,6 +29,55 @@ class Fleet(unittest.TestCase):
         ):
             with self.subTest(live=live), self.assertRaises((ValueError, RuntimeError)):
                 c.enrolled([self.a], live)
+
+    def test_unavailable_enrolled_node_is_suspended_not_removed(self):
+        down = [{"uuid": "two", "node": "B"}]
+        self.assertEqual(c.enrolled([self.a, self.b], [self.a], down), ([self.a], []))
+        with self.assertRaisesRegex(RuntimeError, "review_removed_target"):
+            c.enrolled([self.a, self.b], [self.a], [{"uuid": "other"}])
+
+    def test_incomplete_fleet_never_narrows_protection(self):
+        previous = {"protected": ["192.0.2.1/32", "192.0.2.9/32"]}
+        down = [{"uuid": "two"}]
+        self.assertEqual(
+            c.widen(["192.0.2.2/32"], previous, down),
+            ["192.0.2.1/32", "192.0.2.2/32", "192.0.2.9/32"],
+        )
+        self.assertEqual(c.widen(["192.0.2.2/32"], previous, []), ["192.0.2.2/32"])
+        self.assertEqual(c.widen(["192.0.2.2/32"], None, down), ["192.0.2.2/32"])
+
+    def test_readdressing_keeps_enrolled_node_but_port_change_does_not(self):
+        old = dict(self.a, ip="192.0.2.1", address="a.example", tls_checks=[1])
+        moved = dict(old, ip="192.0.2.2", tls_checks=[2])
+        self.assertTrue(rollout.same_node(old, moved))
+        self.assertFalse(rollout.same_node(old, dict(moved, policy={"tcp": [22]})))
+        self.assertFalse(rollout.same_node(None, moved))
+
+    def test_panel_skips_down_nodes_but_not_a_dead_fleet(self):
+        def node(uuid, up):
+            return {
+                "uuid": uuid,
+                "name": uuid,
+                "address": uuid + ".example",
+                "isDisabled": False,
+                "isConnecting": False,
+                "isConnected": up,
+            }
+
+        def serve(*nodes):
+            reply = json.dumps({"response": list(nodes)})
+            return patch.object(c, "invoke", return_value=reply)
+
+        project = SimpleNamespace(name="lab")
+        with serve(node("up", True), node("down", False)):
+            live, down = c.panel(project)
+        self.assertEqual([n["uuid"] for n in live], ["up"])
+        self.assertEqual([n["uuid"] for n in down], ["down"])
+        with (
+            serve(node("down", False)),
+            self.assertRaisesRegex(RuntimeError, "panel_health"),
+        ):
+            c.panel(project)
 
     def test_ambiguous_binding_fails_before_ssh(self):
         aliases = ["lab-node-a", "lab-node-b"]
@@ -93,7 +143,12 @@ class Fleet(unittest.TestCase):
                 c,
                 code_hashes=lambda: {},
                 validate=lambda v: v,
-                inspect_fleet=lambda p: ([self.a, self.b], previous["protected"], {}),
+                inspect_fleet=lambda p: (
+                    [self.a, self.b],
+                    previous["protected"],
+                    {},
+                    [],
+                ),
                 artifact=lambda *args: new,
                 remote_verify=lambda p, t: previous,
                 probes=lambda p, ts: {"route_count": len(ts)},

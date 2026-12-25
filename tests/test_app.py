@@ -111,7 +111,7 @@ class Application(unittest.TestCase):
         )
         nodes = [dict(n, uuid=n["alias"], address=n["ip"]) for n in self.p.nodes]
         targets, protected = build_artifact.build_targets(self.p, [row], nodes, None)
-        return targets, protected, {"edge1": row}
+        return targets, protected, {"edge1": row}, []
 
     def test_discovered_ssh_collision(self):
         with self.assertRaisesRegex(ValueError, "unsafe_selector"):
