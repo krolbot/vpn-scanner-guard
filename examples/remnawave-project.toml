@@ -1,0 +1,12 @@
+[projects.demo]
+namespace = "demo-guard"
+containers = ["remnanode"]
+# Optional; remove when the project has no such containers.
+optional_containers = ["caddy-selfsteal"]
+
+[projects.demo.remnawave]
+main_alias = "demo-main-server"
+node_prefix = "demo-node-"
+# Optional: a checker container on the main host. Without it coverage is the
+# same TLS check that static projects use.
+checker = "xray-checker"
