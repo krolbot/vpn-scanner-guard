@@ -260,7 +260,7 @@ def build_targets(project, rows, live, main):
             "max_entries": 65536,
             "max_download": MAX_DOWNLOAD,
         }
-        domains = [n["domain"]] if project.nodes else []
+        domains = [n["domain"]] if "domain" in n else []
         for i in public:
             s = i.get("streamSettings", {})
             domains += s.get("realitySettings", {}).get("serverNames", [])

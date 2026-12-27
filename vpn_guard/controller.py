@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .build_artifact import artifact, build_targets, node_code, rules
 from .guard_common import reject_overlap, validate
-from .project import CODE, Project, config_dir
+from .project import CODE, Project, config_dir, identifier
 
 SSH = [
     "ssh",
@@ -147,6 +147,13 @@ def inspect_fleet(project):
         )
         nodes, unavailable = panel(project)
         aliases = bindings(project, nodes, inventory)
+        # A front the panel does not know about (CDN origin) is named in the reviewed inventory.
+        nodes = [
+            dict(n, domain=identifier(d))
+            if (d := inventory["nodes_meta"][aliases[n["uuid"]]].get("domain"))
+            else n
+            for n in nodes
+        ]
         main = inventory["main_server"]["ip"]
         if project.panel.get("checker"):
             endpoint(project.panel["main_alias"], main)
