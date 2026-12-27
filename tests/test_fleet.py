@@ -193,3 +193,44 @@ class Fleet(unittest.TestCase):
         self.assertEqual(
             json.loads((root / "rollback-status.json").read_text())["failed_nodes"], []
         )
+
+
+class CatchUp(unittest.TestCase):
+    """A node that missed accepted updates is brought level in two reviewed steps."""
+
+    def setUp(self):
+        self.calls = []
+        node = {"id": "old", "protected": ["a"]}
+        self.accepted = {"id": "new", "protected": ["a", "b"]}
+        self.original = node
+        patches = {
+            "topology": lambda art, prot: dict(
+                art, id=art["id"] + "+topo", protected=prot
+            ),
+            "rebind": lambda p, t, a, b: self.calls.append(
+                ("rebind", a["id"], b["id"])
+            ),
+            "send_data": lambda p, t, data, base: self.calls.append(
+                ("data", data["id"])
+            ),
+            "remote_verify": lambda p, t, code=True: {},
+        }
+        for name, fake in patches.items():
+            patcher = patch.object(rollout, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_topology_first_then_data_and_reverse_to_undo(self):
+        rollout.catch_up(None, {}, self.accepted, self.original)
+        self.assertEqual(self.calls, [("rebind", "old", "old+topo"), ("data", "new")])
+        self.calls.clear()
+        rollout.undo_catch_up(None, {}, self.accepted, self.original)
+        self.assertEqual(
+            self.calls, [("data", "old+topo"), ("rebind", "old+topo", "old")]
+        )
+
+    def test_matching_protection_needs_no_rebind(self):
+        original = {"id": "old", "protected": ["a", "b"]}
+        with patch.object(rollout, "topology", lambda art, prot: dict(art)):
+            rollout.catch_up(None, {}, self.accepted, original)
+        self.assertEqual(self.calls, [("data", "new")])

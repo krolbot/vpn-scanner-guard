@@ -22,6 +22,7 @@ from .controller import (
     probes,
     remote_verify,
     save,
+    send_data,
     stale_code,
     widen,
 )
@@ -84,6 +85,7 @@ def plan(project):
         raise RuntimeError("review_removed_target")
     candidate = topology(previous, protected) if previous else artifact(protected)
     packages = {}
+    lagging = {}
     upgrades = {}
     backups = {}
     before = {}
@@ -97,7 +99,7 @@ def plan(project):
                 raise RuntimeError("unrecognized_installation")
             v = remote_verify(project, t, code=False)
             if v["artifact_id"] != previous["artifact_id"]:
-                raise RuntimeError("fleet_artifact_drift")
+                lagging[k] = v["artifact_id"]
             if stale_code(project, v):
                 folder = (
                     f"{project.namespace}-code-{digest(node_hashes(project))[:16]}"
@@ -156,6 +158,7 @@ def plan(project):
         unavailable=[n["node"] for n in unavailable],
         node_code=node_hashes(project),
         node_upgrades=upgrades,
+        catch_up=lagging,
         files=code_hashes(),
         node_backups=backups,
         protected_inventory_hash=candidate["protected_hash"],
@@ -171,6 +174,29 @@ def plan(project):
         checker_routes=routes,
     )
     return manifest, packages, previous, candidate, rows
+
+
+def node_artifact(project, t):
+    return validate(
+        json.loads(
+            invoke(SSH + [t["alias"], f"cat /etc/{project.namespace}/artifact.json"])
+        )
+    )
+
+
+def catch_up(project, t, accepted, original):
+    """Bring a node that missed accepted updates to the accepted artifact."""
+    topo = topology(original, accepted["protected"])
+    if topo != original:
+        rebind(project, t, original, topo)
+    send_data(project, t, accepted, remote_verify(project, t, code=False))
+
+
+def undo_catch_up(project, t, accepted, original):
+    topo = topology(original, accepted["protected"])
+    send_data(project, t, topo, remote_verify(project, t, code=False))
+    if topo != original:
+        rebind(project, t, topo, original)
 
 
 def rebind(project, t, previous, candidate):
@@ -258,6 +284,7 @@ def apply(project, manifest, packages, previous, candidate, rows):
         t for t in manifest["targets"] if t["node"] not in manifest["unavailable"]
     ]
     changed = []
+    caught = []
     upgraded = []
     reports = []
     evidence = project.root / "evidence"
@@ -273,6 +300,12 @@ def apply(project, manifest, packages, previous, candidate, rows):
         for t in sorted(targets, key=lambda t: t["node"] not in packages):
             k = t["node"]
             proof = None
+            if k in manifest["catch_up"]:
+                original = node_artifact(project, t)
+                if original["artifact_id"] != manifest["catch_up"][k]:
+                    raise RuntimeError("node_state_changed")
+                caught.append((t, original))
+                catch_up(project, t, previous, original)
             if k in manifest["node_upgrades"]:
                 upgraded.append(t)
                 upgrade(project, t, "upgrade", manifest["node_upgrades"][k])
@@ -360,6 +393,11 @@ def apply(project, manifest, packages, previous, candidate, rows):
                     rebind(project, t, candidate, previous)
             except Exception:
                 failed.append(k)
+        for t, original in reversed(caught):
+            try:
+                undo_catch_up(project, t, previous, original)
+            except Exception:
+                failed.append(t["node"])
         for t in reversed(upgraded):
             try:
                 upgrade(project, t, "restore", manifest["node_upgrades"][t["node"]])

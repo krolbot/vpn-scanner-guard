@@ -134,6 +134,7 @@ def execute(project, args):
             checker_routes=manifest["checker_routes"],
             unavailable=manifest["unavailable"],
             node_upgrades=sorted(manifest["node_upgrades"]),
+            catch_up=sorted(manifest["catch_up"]),
             listeners={
                 t["node"]: {k: t["policy"][k] for k in ("tcp", "udp")}
                 for t in manifest["targets"]
