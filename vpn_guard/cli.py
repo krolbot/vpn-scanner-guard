@@ -133,6 +133,8 @@ def execute(project, args):
             protected=manifest["protected_count"],
             checker_routes=manifest["checker_routes"],
             unavailable=manifest["unavailable"],
+            retired=manifest["retired"],
+            rebound=manifest["rebound"],
             node_upgrades=sorted(manifest["node_upgrades"]),
             catch_up=sorted(manifest["catch_up"]),
             listeners={

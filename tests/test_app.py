@@ -161,6 +161,13 @@ class Application(unittest.TestCase):
             cli.execute(self.p, args)
         self.assertEqual(controller.accepted(self.p), (m, data))
         self.assertFalse(cli.status(self.p)["review_required"])
+        gone = ([], fleet[1], {}, [])
+        with patch.multiple(
+            rollout,
+            inspect_fleet=lambda p: gone,
+            probes=lambda *args: {"route_count": 0},
+        ):
+            self.assertEqual(rollout.plan(self.p)[0]["retired"], ["edge1"])
         self.path.write_text(
             self.text + "\n# whitespace and another project\n[projects.other]\n"
         )

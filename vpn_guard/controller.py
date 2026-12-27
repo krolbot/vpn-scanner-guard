@@ -148,7 +148,8 @@ def inspect_fleet(project):
         nodes, unavailable = panel(project)
         aliases = bindings(project, nodes, inventory)
         main = inventory["main_server"]["ip"]
-        endpoint(project.panel["main_alias"], main)
+        if project.panel.get("checker"):
+            endpoint(project.panel["main_alias"], main)
 
     def inspect(n):
         alias = aliases[n["uuid"]]
@@ -286,7 +287,7 @@ def cover(t):
 
 
 def probes(project, targets):
-    if project.nodes:
+    if not project.panel.get("checker"):
         for target in targets:
             cover(target)
         return {"route_count": 0}

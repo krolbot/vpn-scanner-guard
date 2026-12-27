@@ -168,7 +168,11 @@ class Project:
             panel = cfg["remnawave"]
             if (
                 not isinstance(panel, dict)
-                or set(panel) != {"main_alias", "node_prefix", "checker"}
+                or not {"main_alias", "node_prefix"} <= set(panel) <= {
+                    "main_alias",
+                    "node_prefix",
+                    "checker",
+                }
                 or not required
             ):
                 raise ValueError("invalid_remnawave_config")

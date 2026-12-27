@@ -53,6 +53,38 @@ class Fleet(unittest.TestCase):
         self.assertFalse(rollout.same_node(old, dict(moved, policy={"tcp": [22]})))
         self.assertFalse(rollout.same_node(None, moved))
 
+    def test_source_change_rebinds_accepted_targets_by_alias(self):
+        old = dict(self.a, uuid="alias-a", node="a-old", alias="node-a")
+        moved = dict(old, uuid="real-uuid", node="Alpha")
+        known = {"alias-a": old, "gone": dict(self.b, uuid="gone", alias="node-b")}
+        rebound, changes = rollout.rebind_identity(known, [moved], [])
+        self.assertEqual(rebound["real-uuid"], moved)
+        self.assertEqual(rebound["gone"], known["gone"])
+        self.assertEqual(
+            changes,
+            [
+                {
+                    "alias": old["alias"],
+                    "uuid": ["alias-a", "real-uuid"],
+                    "node": ["a-old", "Alpha"],
+                }
+            ],
+        )
+        other = dict(moved, policy={"tcp": [22]})
+        self.assertEqual(rollout.rebind_identity(known, [other], [])[1], [])
+        with self.assertRaisesRegex(RuntimeError, "rebind_requires_connected_fleet"):
+            rollout.rebind_identity(known, [moved], [{"uuid": "down"}])
+
+    def test_panel_without_checker_covers_by_tls_only(self):
+        project = SimpleNamespace(nodes=[], panel={"main_alias": "lab-main"})
+        with (
+            patch.object(c, "cover") as cover,
+            patch.object(c, "invoke") as invoke,
+        ):
+            self.assertEqual(c.probes(project, [self.a]), {"route_count": 0})
+        cover.assert_called_once_with(self.a)
+        invoke.assert_not_called()
+
     def test_panel_skips_down_nodes_but_not_a_dead_fleet(self):
         def node(uuid, up):
             return {

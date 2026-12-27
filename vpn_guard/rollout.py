@@ -32,10 +32,36 @@ from .guard_common import digest, validate
 ENDPOINT = ("ip", "address", "domains", "tls_checks")
 
 
-def same_node(old, new):
+def same_node(old, new, ignore=ENDPOINT):
     return bool(old) and all(
-        old.get(k) == new.get(k) for k in old.keys() | new.keys() if k not in ENDPOINT
+        old.get(k) == new.get(k) for k in old.keys() | new.keys() if k not in ignore
     )
+
+
+def rebind_identity(known, targets, unavailable):
+    """Match accepted targets to live ones by alias when the fleet source changed their uuid or name."""
+    rebound = {}
+    for t in targets:
+        old = next((o for o in known.values() if o["alias"] == t["alias"]), None)
+        if (
+            old
+            and old["uuid"] != t["uuid"]
+            and t["uuid"] not in known
+            and same_node(old, t, ENDPOINT + ("uuid", "node"))
+        ):
+            rebound[old["uuid"]] = dict(old, uuid=t["uuid"], node=t["node"])
+    if rebound and unavailable:
+        raise RuntimeError("rebind_requires_connected_fleet")
+    changes = [
+        {
+            "alias": known[u]["alias"],
+            "uuid": [u, n["uuid"]],
+            "node": [known[u]["node"], n["node"]],
+        }
+        for u, n in sorted(rebound.items())
+    ]
+    moved = {u: rebound.get(u, t) for u, t in known.items()}
+    return {t["uuid"]: t for t in moved.values()}, changes
 
 
 def topology(previous, protected):
@@ -79,10 +105,11 @@ def plan(project):
     known = {t["uuid"]: t for t in old.get("targets", [])}
     if previous and (not known or len(known) != len(old["targets"])):
         raise ValueError("invalid_enrollment")
+    known, rebound = rebind_identity(known, targets, unavailable)
     protected = widen(protected, previous, unavailable)
     suspended = {n["uuid"] for n in unavailable}
-    if set(known) - {t["uuid"] for t in targets} - suspended:
-        raise RuntimeError("review_removed_target")
+    # A node absent from the source of the fleet (panel or config) is retired.
+    retired = set(known) - {t["uuid"] for t in targets} - suspended
     candidate = topology(previous, protected) if previous else artifact(protected)
     packages = {}
     lagging = {}
@@ -131,7 +158,9 @@ def plan(project):
             packages[k] = p
             backups[k] = p["backup"]
         before[k] = row["containers"]
-    routes = probes(project, targets)["route_count"] if project.panel else 0
+    routes = (
+        probes(project, targets)["route_count"] if project.panel.get("checker") else 0
+    )
     manifest = dict(
         format=3,
         project=project.name,
@@ -153,9 +182,11 @@ def plan(project):
             "controlled drop on install",
             "HTTPS",
         ]
-        + (["checker routes"] if project.panel else []),
+        + (["checker routes"] if project.panel.get("checker") else []),
         targets=targets + [known[u] for u in sorted(suspended & known.keys())],
         unavailable=[n["node"] for n in unavailable],
+        retired=sorted(known[u]["node"] for u in retired),
+        rebound=rebound,
         node_code=node_hashes(project),
         node_upgrades=upgrades,
         catch_up=lagging,
@@ -345,7 +376,11 @@ def apply(project, manifest, packages, previous, candidate, rows):
                 ):
                     raise RuntimeError("controlled_drop")
             ports = cover(t)
-            routes = probes(project, [t])["route_count"] if project.panel else 0
+            routes = (
+                probes(project, [t])["route_count"]
+                if project.panel.get("checker")
+                else 0
+            )
             if k in packages:
                 invoke(
                     SSH
