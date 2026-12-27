@@ -55,7 +55,9 @@ class Fleet(unittest.TestCase):
 
     def test_source_change_rebinds_accepted_targets_by_alias(self):
         old = dict(self.a, uuid="alias-a", node="a-old", alias="node-a")
+        old["policy"] = dict(old["policy"], node="a-old")
         moved = dict(old, uuid="real-uuid", node="Alpha")
+        moved["policy"] = dict(old["policy"], node="Alpha")
         known = {"alias-a": old, "gone": dict(self.b, uuid="gone", alias="node-b")}
         rebound, changes = rollout.rebind_identity(known, [moved], [])
         self.assertEqual(rebound["real-uuid"], moved)
@@ -70,7 +72,7 @@ class Fleet(unittest.TestCase):
                 }
             ],
         )
-        other = dict(moved, policy={"tcp": [22]})
+        other = dict(moved, policy={"tcp": [22], "node": "Alpha"})
         self.assertEqual(rollout.rebind_identity(known, [other], [])[1], [])
         with self.assertRaisesRegex(RuntimeError, "rebind_requires_connected_fleet"):
             rollout.rebind_identity(known, [moved], [{"uuid": "down"}])

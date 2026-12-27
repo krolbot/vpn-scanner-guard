@@ -24,6 +24,7 @@ from .controller import (
     save,
     send_data,
     stale_code,
+    unlabeled,
     widen,
 )
 from .guard_common import digest, validate
@@ -47,9 +48,15 @@ def rebind_identity(known, targets, unavailable):
             old
             and old["uuid"] != t["uuid"]
             and t["uuid"] not in known
-            and same_node(old, t, ENDPOINT + ("uuid", "node"))
+            and same_node(
+                dict(old, policy=unlabeled(old["policy"])),
+                dict(t, policy=unlabeled(t["policy"])),
+                ENDPOINT + ("uuid", "node"),
+            )
         ):
-            rebound[old["uuid"]] = dict(old, uuid=t["uuid"], node=t["node"])
+            rebound[old["uuid"]] = dict(
+                old, uuid=t["uuid"], node=t["node"], policy=t["policy"]
+            )
     if rebound and unavailable:
         raise RuntimeError("rebind_requires_connected_fleet")
     changes = [

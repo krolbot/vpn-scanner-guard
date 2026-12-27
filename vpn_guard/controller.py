@@ -74,7 +74,7 @@ def panel(project):
         "response"
     ]
     if not nodes or any(
-        not n["uuid"] or not re.fullmatch("[A-Za-z0-9_-]+", n["name"]) for n in nodes
+        not n["uuid"] or not re.fullmatch("[A-Za-z0-9][A-Za-z0-9 _-]*", n["name"]) for n in nodes
     ):
         raise ValueError("invalid_fleet")
     for key in ("uuid", "name", "address"):
@@ -322,7 +322,7 @@ def remote_verify(project, t, *, code=True):
         c["name"] for c in result["containers"] if c["running"]
     }:
         raise RuntimeError("container_health")
-    if result["policy"] != t["policy"]:
+    if unlabeled(result["policy"]) != unlabeled(t["policy"]):
         raise RuntimeError("node_policy_drift")
     if code and stale_code(project, result):
         raise RuntimeError("node_code_drift")
@@ -331,6 +331,11 @@ def remote_verify(project, t, *, code=True):
         if result["rules"][str(f)] != rules(project, f, t["policy"]):
             raise RuntimeError("selector_mismatch")
     return result
+
+
+def unlabeled(policy):
+    """The node label is display text from the fleet source; renaming it changes no rule."""
+    return dict(policy, node=None)
 
 
 def code_hashes():
